@@ -88,7 +88,7 @@ void main() {
       ),
     );
 
-    expect(find.text('X'), findsOneWidget);
+    expect(find.bySemanticsLabel('Ox'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 500));
     expect(completed, isFalse);
 
@@ -450,7 +450,7 @@ void main() {
           (w) =>
               w is Transform &&
               w.transform.storage[0] != 1.0 &&
-              w.child is Transform,
+              w.child is SizedBox,
         ),
       );
     }

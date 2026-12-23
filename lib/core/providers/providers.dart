@@ -12,6 +12,7 @@ import '../../data/services/audio_query_service.dart';
 import '../../data/services/download_service.dart';
 import '../../data/services/link_resolver.dart';
 import '../../data/services/player_service.dart';
+import '../../data/services/youtube_extractor.dart';
 
 // ---------------------------------------------------------------------------
 // Database & DAOs
@@ -234,12 +235,17 @@ final linkResolverProvider = Provider<LinkResolver>((ref) {
   return LinkResolver();
 });
 
+final youtubeExtractorProvider = Provider<YouTubeExtractor>((ref) {
+  return YouTubeExtractor();
+});
+
 final downloadServiceProvider = Provider<DownloadService>((ref) {
   return DownloadService(
     downloadDao: ref.watch(downloadDaoProvider),
     songDao: ref.watch(songDaoProvider),
     playlistDao: ref.watch(playlistDaoProvider),
     linkResolver: ref.watch(linkResolverProvider),
+    youtubeExtractor: ref.watch(youtubeExtractorProvider),
   );
 });
 

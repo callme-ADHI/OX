@@ -13,6 +13,7 @@ import 'package:ox/data/services/audio_query_service.dart';
 import 'package:ox/data/services/download_service.dart';
 import 'package:ox/data/services/link_resolver.dart';
 import 'package:ox/data/services/player_service.dart';
+import 'package:ox/data/services/youtube_extractor.dart';
 
 class _FakeHttpAdapter implements HttpClientAdapter {
   _FakeHttpAdapter(this.handler);
@@ -459,6 +460,84 @@ void main() {
           await resolver.resolve('https://site.example.com/direct-video');
       expect(directVideo.isSupported, isTrue);
       expect(directVideo.source, LinkSource.direct);
+
+      // Verify modern YouTube lockupViewModel playlist Innertube browse fallback.
+      final ytPlaylistDio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          if (options.uri.path.contains('/youtubei/v1/browse')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'header': {
+                  'pageHeaderRenderer': {'pageTitle': 'Modern Mix 2026'},
+                },
+                'contents': [
+                  {
+                    'lockupViewModel': {
+                      'contentId': 'kPa7bsKwL-c',
+                      'contentImage': {
+                        'thumbnailViewModel': {
+                          'image': {
+                            'sources': [
+                              {'url': 'https://i.ytimg.com/vi/kPa7bsKwL-c/hqdefault.jpg'},
+                            ],
+                          },
+                          'overlays': [
+                            {
+                              'thumbnailBottomOverlayViewModel': {
+                                'badges': [
+                                  {
+                                    'thumbnailBadgeViewModel': {'text': '4:13'},
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                      'metadata': {
+                        'lockupMetadataViewModel': {
+                          'title': {'content': 'Lady Gaga - Die With A Smile'},
+                          'metadata': {
+                            'contentMetadataViewModel': {
+                              'metadataRows': [
+                                {
+                                  'metadataParts': [
+                                    {
+                                      'text': {'content': 'Lady Gaga'},
+                                    },
+                                  ],
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          return ResponseBody.fromString('', 404);
+        });
+      final ytResolver = LinkResolver(
+        dio: ytPlaylistDio,
+        youtubeFactory: () => throw Exception('force innertube fallback'),
+      );
+      final ytPl = await ytResolver
+          .resolve('https://www.youtube.com/playlist?list=PLModernTest');
+      expect(ytPl.isSupported, isTrue);
+      expect(ytPl.type, ResolvedLinkType.playlist);
+      expect(ytPl.playlistTitle, 'Modern Mix 2026');
+      expect(ytPl.items.length, 1);
+      expect(ytPl.items.first.videoId, 'kPa7bsKwL-c');
+      expect(ytPl.items.first.title, 'Die With A Smile');
+      expect(ytPl.items.first.artist, 'Lady Gaga');
+      expect(ytPl.items.first.duration, const Duration(minutes: 4, seconds: 13));
     });
   });
 
@@ -702,6 +781,296 @@ void main() {
       expect(songs.every((s) => s.filePath.endsWith('.m4a')), isTrue);
       expect(songs.every((s) => s.duration == const Duration(seconds: 215)), isTrue);
     });
+
+    test(
+        'YouTubeExtractor falls through strategies, supports YtDlpBinaryStrategy & RemoteConfig, and surfaces friendly failure message',
+        () async {
+      final attemptLog = <String>[];
+
+      final extractor = YouTubeExtractor(
+        strategyTimeout: const Duration(milliseconds: 120),
+        strategies: [
+          _TestStrategy('PrimaryAndroid', (videoId) async {
+            attemptLog.add('PrimaryAndroid:$videoId');
+            throw Exception('403 forbidden');
+          }),
+          _TestStrategy('SecondaryIos', (videoId) async {
+            attemptLog.add('SecondaryIos:$videoId');
+            return null;
+          }),
+          YtDlpBinaryStrategy(), // Stubbed (returns null cleanly).
+          _TestStrategy('FallbackRemote', (videoId) async {
+            attemptLog.add('FallbackRemote:$videoId');
+            return ResolvedStream(
+              videoId: videoId,
+              url: Uri.parse('https://cdn.example.com/audio.m4a'),
+              strategyName: 'FallbackRemote',
+              containerName: 'mp4',
+              audioCodec: 'mp4a.40.2',
+            );
+          }),
+        ],
+      );
+
+      final resolved = await extractor.extract('dQw4w9WgXcQ');
+      expect(resolved.strategyName, 'FallbackRemote');
+      expect(extractor.lastSucceededStrategy, 'FallbackRemote');
+      expect(
+        attemptLog,
+        [
+          'PrimaryAndroid:dQw4w9WgXcQ',
+          'SecondaryIos:dQw4w9WgXcQ',
+          'FallbackRemote:dQw4w9WgXcQ',
+        ],
+      );
+
+      // Verify YtDlpBinaryStrategy parses JSON cleanly when executable is wired.
+      final fakeYtDlp = YtDlpBinaryStrategy(
+        binaryPath: '/opt/fake/yt-dlp',
+        processRun: (exe, args) async {
+          expect(exe, '/opt/fake/yt-dlp');
+          expect(args, contains('-j'));
+          return ProcessResult(
+            0,
+            0,
+            jsonEncode({
+              'url': 'https://rr1.example.com/videoplayback?itag=140',
+              'ext': 'm4a',
+              'acodec': 'mp4a.40.2',
+              'filesize': 4321098,
+              'http_headers': {'User-Agent': 'yt-dlp-test'},
+            }),
+            '',
+          );
+        },
+      );
+      final ytDlpStream = await fakeYtDlp.tryExtract('dQw4w9WgXcQ');
+      expect(ytDlpStream, isNotNull);
+      expect(ytDlpStream!.containerName, 'm4a');
+      expect(ytDlpStream.headers['User-Agent'], 'yt-dlp-test');
+
+      // Verify RemoteConfigClientStrategy fetches, caches, and resolves direct Innertube JSON.
+      final cfgTempDir = await Directory.systemTemp.createTemp('ox_cfg_test_');
+      addTearDown(() async {
+        if (await cfgTempDir.exists()) await cfgTempDir.delete(recursive: true);
+      });
+      final cfgDio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          if (options.uri.path.endsWith('/extractor_config.json')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'clients': [
+                  {
+                    'apiUrl': 'https://www.youtube.com/youtubei/v1/player',
+                    'payload': {
+                      'context': {
+                        'client': {
+                          'clientName': 'ANDROID_VR',
+                          'clientVersion': '1.60.0',
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          if (options.uri.path.contains('/youtubei/v1/player')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'streamingData': {
+                  'adaptiveFormats': [
+                    {
+                      'url': 'https://rr2.example.com/blocked.m4a',
+                      'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                      'bitrate': 192000,
+                      'contentLength': '999999',
+                    },
+                    {
+                      'url': 'https://rr2.example.com/audio.m4a',
+                      'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                      'bitrate': 128000,
+                      'contentLength': '123456',
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          if (options.uri.path.endsWith('/blocked.m4a')) {
+            return ResponseBody.fromString('', 403);
+          }
+          if (options.uri.path.endsWith('/audio.m4a')) {
+            return ResponseBody.fromBytes(
+              const [0],
+              206,
+              headers: {
+                'content-range': ['bytes 0-0/123456'],
+              },
+            );
+          }
+          return ResponseBody.fromString('', 404);
+        });
+      final remoteStrategy = RemoteConfigClientStrategy(
+        youtubeFactory: () => throw Exception('skip youtube_explode in unit test'),
+        dio: cfgDio,
+        configUrl: 'https://raw.example.com/extractor_config.json',
+        cacheDirProvider: () async => cfgTempDir,
+      );
+      final remoteStream = await remoteStrategy.tryExtract('dQw4w9WgXcQ');
+      expect(remoteStream, isNotNull);
+      expect(remoteStream!.url.toString(), 'https://rr2.example.com/audio.m4a');
+      expect(
+        File('${cfgTempDir.path}/ox_extractor_config.json').existsSync(),
+        isTrue,
+      );
+
+      // Verify all-strategy failure surfaces exact user-facing unavailable message in DownloadService.
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_yt_fail_');
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+      });
+
+      final failingExtractor = YouTubeExtractor(
+        strategies: [
+          _TestStrategy('AndroidClient', (_) async => null),
+          _TestStrategy('IosClient', (_) async => throw Exception('throttled')),
+        ],
+      );
+      final dlService = DownloadService(
+        downloadDao: db.downloadDao,
+        songDao: db.songDao,
+        playlistDao: db.playlistDao,
+        linkResolver: LinkResolver(dio: Dio()),
+        youtubeExtractor: failingExtractor,
+        documentsDirProvider: () async => tempRoot,
+        tempDirProvider: () async => tempRoot,
+      );
+
+      final ids = await dlService.enqueueTracks(const [
+        ResolvedTrackMeta(
+          id: 'yt-1',
+          sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          title: 'Test Video',
+          artist: 'Artist',
+          source: LinkSource.youtube,
+          videoId: 'dQw4w9WgXcQ',
+        ),
+      ]);
+
+      DownloadTask? failedTask;
+      for (var i = 0; i < 40; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        final t = await db.downloadDao.getTask(ids.first);
+        if (t?.status == TaskStatus.failed) {
+          failedTask = t;
+          break;
+        }
+      }
+      expect(failedTask?.status, TaskStatus.failed);
+      expect(
+        failedTask?.errorMessage,
+        YouTubeExtractor.defaultUnavailableMessage,
+      );
+    });
+
+    test(
+        'YouTubeExtractor rejects streams blocked beyond 1 MiB and falls back to IOS_PRODUCER',
+        () async {
+      final probeLog = <String>[];
+      final fakeDio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, requestStream) async {
+          if (options.uri.path.contains('/youtubei/v1/player')) {
+            final bytes = await requestStream?.fold<List<int>>(
+                  <int>[],
+                  (acc, chunk) => acc..addAll(chunk),
+                ) ??
+                const <int>[];
+            final body = bytes.isEmpty
+                ? <String, dynamic>{}
+                : jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+            final clientName =
+                (body['context'] as Map?)?['client']?['clientName']?.toString();
+            final isProducer = clientName == 'IOS_PRODUCER';
+            final url = isProducer
+                ? 'https://rr2.example.com/open_producer.m4a'
+                : 'https://rr2.example.com/capped_1mb.m4a';
+            return ResponseBody.fromString(
+              jsonEncode({
+                'streamingData': {
+                  'adaptiveFormats': [
+                    {
+                      'itag': 140,
+                      'url': url,
+                      'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                      'bitrate': 128000,
+                      'contentLength': '5120611',
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+
+          final range = options.headers['Range']?.toString() ?? '';
+          probeLog.add('${options.uri.path}:$range');
+
+          if (options.uri.path.endsWith('/capped_1mb.m4a')) {
+            if (range == 'bytes=0-0') {
+              return ResponseBody.fromBytes(
+                const [0],
+                206,
+                headers: {
+                  'content-range': ['bytes 0-0/5120611'],
+                },
+              );
+            }
+            // Reject beyond 1 MiB (e.g. bytes=1572864-1572864) like YouTube GVS PO-token wall.
+            return ResponseBody.fromString('', 403);
+          }
+
+          if (options.uri.path.endsWith('/open_producer.m4a')) {
+            return ResponseBody.fromBytes(
+              const [0],
+              206,
+              headers: {
+                'content-range': ['bytes 0-0/5120611'],
+              },
+            );
+          }
+
+          return ResponseBody.fromString('', 404);
+        });
+
+      final extractor = YouTubeExtractor(
+        dio: fakeDio,
+        youtubeFactory: () => throw Exception('skip manifest fallback'),
+      );
+
+      final resolved = await extractor.extract('naUqWQ-of6o');
+      expect(
+        resolved.url.toString(),
+        'https://rr2.example.com/open_producer.m4a',
+      );
+      expect(resolved.strategyName, contains('IosClientStrategy'));
+      expect(resolved.totalBytes, 5120611);
+      expect(probeLog, contains('/capped_1mb.m4a:bytes=1572864-1572864'));
+      expect(probeLog, contains('/open_producer.m4a:bytes=1572864-1572864'));
+    });
   });
 
   test('parseArtistAndTitle handles separator and fallbacks', () {
@@ -714,4 +1083,15 @@ void main() {
       (artist: 'Channel Name', title: 'Single Title'),
     );
   });
+}
+
+class _TestStrategy implements ExtractionStrategy {
+  _TestStrategy(this.name, this._fn);
+
+  @override
+  final String name;
+  final Future<ResolvedStream?> Function(String videoId) _fn;
+
+  @override
+  Future<ResolvedStream?> tryExtract(String videoId) => _fn(videoId);
 }

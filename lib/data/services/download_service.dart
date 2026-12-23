@@ -18,6 +18,7 @@ import '../models/download_task.dart';
 import '../models/resolved_link.dart';
 import '../models/song.dart';
 import 'link_resolver.dart';
+import 'youtube_extractor.dart';
 
 const _uuid = Uuid();
 
@@ -42,6 +43,7 @@ class DownloadService {
     required this.songDao,
     required this.playlistDao,
     required this.linkResolver,
+    YouTubeExtractor? youtubeExtractor,
     Dio? dio,
     YoutubeExplode Function()? youtubeFactory,
     FfmpegTranscodeFn? ffmpegTranscode,
@@ -67,12 +69,20 @@ class DownloadService {
         _probeDuration = probeDuration ?? _defaultProbeDuration,
         _documentsDirProvider =
             documentsDirProvider ?? getApplicationDocumentsDirectory,
-        _tempDirProvider = tempDirProvider ?? getTemporaryDirectory;
+        _tempDirProvider = tempDirProvider ?? getTemporaryDirectory {
+    _youtubeExtractor = youtubeExtractor ??
+        YouTubeExtractor(
+          dio: _dio,
+          youtubeFactory: _youtubeFactory,
+          cacheDirProvider: _tempDirProvider,
+        );
+  }
 
   final DownloadDao downloadDao;
   final SongDao songDao;
   final PlaylistDao playlistDao;
   final LinkResolver linkResolver;
+  late final YouTubeExtractor _youtubeExtractor;
   final Dio _dio;
   final YoutubeExplode Function() _youtubeFactory;
   final FfmpegTranscodeFn _ffmpegTranscode;
@@ -93,16 +103,6 @@ class DownloadService {
     '.wav',
     '.flac',
   };
-
-  /// Ordered fallback chain of YouTube API clients for resilient extraction.
-  static final List<YoutubeApiClient> _ytClientFallbackChain = [
-    YoutubeApiClient.androidVr,
-    YoutubeApiClient.ios,
-    YoutubeApiClient.androidSdkless,
-    YoutubeApiClient.androidMusic,
-    YoutubeApiClient.tv,
-    YoutubeApiClient.safari,
-  ];
 
   /// Enqueues one or more resolved tracks for download, optionally auto-creating
   /// an Ox playlist once all tasks in the batch finish.
@@ -288,6 +288,8 @@ class DownloadService {
       }
     } on _CancelledException {
       await downloadDao.markCancelled(taskId);
+    } on ExtractionFailedException catch (e) {
+      await downloadDao.markFailed(taskId, e.message);
     } on _UnsupportedSourceException catch (e) {
       await downloadDao.markFailed(taskId, e.message);
     } catch (e) {
@@ -307,146 +309,67 @@ class DownloadService {
     required Directory audioDir,
     required CancelToken cancelToken,
   }) async {
-    final yt = _youtubeFactory();
-    try {
-      final parsedUri = Uri.tryParse(meta.sourceUrl);
-      final rawVideoId = meta.videoId ??
-          (parsedUri != null
-              ? LinkResolver.extractYouTubeVideoId(parsedUri)
-              : null) ??
-          VideoId.parseVideoId(meta.sourceUrl) ??
-          meta.sourceUrl;
+    final parsedUri = Uri.tryParse(meta.sourceUrl);
+    final rawVideoId = meta.videoId ??
+        (parsedUri != null
+            ? LinkResolver.extractYouTubeVideoId(parsedUri)
+            : null) ??
+        VideoId.parseVideoId(meta.sourceUrl) ??
+        meta.sourceUrl;
 
-      Object? lastError;
-      final safeName = _sanitizeFileName(meta.title);
-      final finalFile = File(
-        p.join(audioDir.path, '${safeName}_${taskId.substring(0, 6)}.m4a'),
-      );
+    final safeName = _sanitizeFileName(meta.title);
+    final shortId = taskId.substring(0, 6);
+    final finalFile = File(p.join(audioDir.path, '${safeName}_$shortId.m4a'));
+    var attemptIndex = 0;
 
-      for (final client in _ytClientFallbackChain) {
+    return _youtubeExtractor.extractAndConsume<File>(
+      rawVideoId,
+      shouldAbort: (err) =>
+          err is _CancelledException ||
+          _cancelledTaskIds.contains(taskId) ||
+          cancelToken.isCancelled ||
+          (err is DioException && CancelToken.isCancel(err)),
+      (resolved) async {
         if (_cancelledTaskIds.contains(taskId) || cancelToken.isCancelled) {
           throw const _CancelledException();
         }
-        if (lastError != null) {
+        if (attemptIndex > 0) {
           await downloadDao.updateProgress(
             taskId,
             0.0,
             status: TaskStatus.downloading,
           );
         }
+        attemptIndex++;
 
-        StreamManifest manifest;
-        try {
-          manifest = await yt.videos.streamsClient
-              .getManifest(
-                rawVideoId,
-                ytClients: [client],
-                requireWatchPage: false,
-              )
-              .timeout(const Duration(seconds: 20));
-        } catch (e) {
-          try {
-            manifest = await yt.videos.streamsClient
-                .getManifest(
-                  rawVideoId,
-                  ytClients: [client],
-                  requireWatchPage: true,
-                )
-                .timeout(const Duration(seconds: 20));
-          } catch (innerErr) {
-            lastError = innerErr;
-            continue;
-          }
+        if (resolved.isHls) {
+          return _transcodeRemoteHls(
+            taskId: taskId,
+            hlsUrl: resolved.url.toString(),
+            audioDir: audioDir,
+            safeName: safeName,
+            shortId: shortId,
+          );
         }
 
-        final candidateStream = _pickBestAudioStream(manifest);
-        if (candidateStream == null) {
-          lastError = const _UnsupportedSourceException(
-            'No downloadable audio stream found in manifest.',
-          );
-          continue;
-        }
-
-        // HLS streams (.m3u8) are fetched & remuxed directly via FFmpeg.
-        if (candidateStream.container == StreamContainer.m3u8 ||
-            candidateStream is HlsAudioStreamInfo ||
-            candidateStream is HlsMuxedStreamInfo) {
-          await downloadDao.updateProgress(
-            taskId,
-            0.5,
-            status: TaskStatus.converting,
-          );
-          final res = await _ffmpegTranscode(
-            candidateStream.url.toString(),
-            finalFile.path,
-          );
-          if (res.success && await finalFile.exists()) {
-            return finalFile;
-          }
-          lastError = _UnsupportedSourceException(
-            res.errorDetail ?? 'HLS audio conversion failed.',
-          );
-          continue;
-        }
-
-        final containerExt = '.${candidateStream.container.name.toLowerCase()}';
+        final containerExt = resolved.containerName.isEmpty
+            ? '.mp4'
+            : '.${resolved.containerName}';
         final tempFile = File(p.join(tempDir.path, 'ox_yt_$taskId$containerExt'));
 
         var downloadedOk = false;
+        final streamInfo = resolved.streamInfo;
 
-        // 1. Prefer direct Dio download on non-segmented streams for fast progress & accurate 403 errors.
-        if (candidateStream.fragments.isEmpty) {
-          try {
-            final clientUa = (client.payload['context']
-                        as Map<String, dynamic>?)?['client']
-                    ?['userAgent']
-                ?.toString();
-            await _dio.download(
-              candidateStream.url.toString(),
-              tempFile.path,
-              cancelToken: cancelToken,
-              options: Options(
-                headers: {
-                  ...client.headers,
-                  if (clientUa != null && clientUa.isNotEmpty)
-                    'User-Agent': clientUa,
-                },
-              ),
-              onReceiveProgress: (received, total) {
-                final effectiveTotal =
-                    total > 0 ? total : candidateStream.size.totalBytes;
-                if (effectiveTotal <= 0) return;
-                unawaited(
-                  downloadDao.updateProgress(
-                    taskId,
-                    (received / effectiveTotal).clamp(0.0, 0.95),
-                  ),
-                );
-              },
-            );
-            downloadedOk =
-                await tempFile.exists() && await tempFile.length() > 0;
-          } on DioException catch (dioErr) {
-            if (CancelToken.isCancel(dioErr) ||
-                _cancelledTaskIds.contains(taskId)) {
-              if (await tempFile.exists()) await tempFile.delete();
-              throw const _CancelledException();
-            }
-            lastError = dioErr;
-            if (await tempFile.exists()) await tempFile.delete();
-          } catch (dioErr) {
-            lastError = dioErr;
-            if (await tempFile.exists()) await tempFile.delete();
-          }
-        }
-
-        // 2. Fallback to YoutubeExplode range-chunk stream client (handles throttled/segmented streams).
-        if (!downloadedOk) {
+        // 1. Prefer YoutubeExplode's chunked Range client FIRST when StreamInfo exists:
+        // YouTube throttles/drops continuous single-GET transfers on googlevideo.com
+        // (often stalling 60s+), whereas chunked Range streams finish at full speed (~1s).
+        if (streamInfo != null) {
+          final yt = _youtubeFactory();
           try {
             await _streamYouTubeToFile(
               yt: yt,
               taskId: taskId,
-              streamInfo: candidateStream,
+              streamInfo: streamInfo,
               tempFile: tempFile,
               cancelToken: cancelToken,
             );
@@ -455,14 +378,68 @@ class DownloadService {
           } on _CancelledException {
             if (await tempFile.exists()) await tempFile.delete();
             rethrow;
-          } catch (streamErr) {
-            lastError = streamErr;
+          } catch (_) {
             if (await tempFile.exists()) await tempFile.delete();
+          } finally {
+            yt.close();
+          }
+        }
+
+        // 2. Fallback / direct Innertube & yt-dlp path: download in 512KB HTTP Range
+        // chunks when total length is known so YouTube CDN doesn't throttle single GETs.
+        if (!downloadedOk) {
+          try {
+            if (resolved.totalBytes > 512 * 1024 &&
+                (streamInfo == null || streamInfo.fragments.isEmpty)) {
+              await _downloadInRangeChunks(
+                url: resolved.url.toString(),
+                destFile: tempFile,
+                totalBytes: resolved.totalBytes,
+                headers: resolved.headers,
+                taskId: taskId,
+                cancelToken: cancelToken,
+              );
+            } else {
+              await _dio.download(
+                resolved.url.toString(),
+                tempFile.path,
+                cancelToken: cancelToken,
+                options: Options(
+                  receiveTimeout: const Duration(seconds: 30),
+                  headers: resolved.headers,
+                ),
+                onReceiveProgress: (received, total) {
+                  final effectiveTotal =
+                      total > 0 ? total : resolved.totalBytes;
+                  if (effectiveTotal <= 0) return;
+                  unawaited(
+                    downloadDao.updateProgress(
+                      taskId,
+                      (received / effectiveTotal).clamp(0.0, 0.95),
+                    ),
+                  );
+                },
+              );
+            }
+            downloadedOk =
+                await tempFile.exists() && await tempFile.length() > 0;
+          } on DioException catch (dioErr) {
+            if (CancelToken.isCancel(dioErr) ||
+                _cancelledTaskIds.contains(taskId)) {
+              if (await tempFile.exists()) await tempFile.delete();
+              throw const _CancelledException();
+            }
+            if (await tempFile.exists()) await tempFile.delete();
+            rethrow;
+          } catch (_) {
+            if (await tempFile.exists()) await tempFile.delete();
+            rethrow;
           }
         }
 
         if (!downloadedOk) {
-          continue;
+          if (await tempFile.exists()) await tempFile.delete();
+          throw const _UnsupportedSourceException('Empty YouTube stream.');
         }
 
         if (_cancelledTaskIds.contains(taskId) || cancelToken.isCancelled) {
@@ -470,15 +447,9 @@ class DownloadService {
           throw const _CancelledException();
         }
 
-        // AAC in MP4 container (.mp4) plays directly as .m4a on both iOS & Android.
-        final isMp4Container = candidateStream.container == StreamContainer.mp4;
-        final isAudioOnly = candidateStream is AudioOnlyStreamInfo;
-        final audioCodec =
-            candidateStream is AudioOnlyStreamInfo
-                ? candidateStream.audioCodec.toLowerCase()
-                : '';
-        final isNativeAac =
-            isMp4Container && isAudioOnly && !audioCodec.contains('opus');
+        final isNativeAac = resolved.containerName == 'mp4' &&
+            resolved.isAudioOnly &&
+            !resolved.audioCodec.contains('opus');
 
         if (isNativeAac) {
           await tempFile.copy(finalFile.path);
@@ -486,7 +457,6 @@ class DownloadService {
           return finalFile;
         }
 
-        // Conditional FFmpeg remux/transcode for WebM/Opus or muxed streams.
         await downloadDao.updateProgress(
           taskId,
           0.96,
@@ -494,58 +464,14 @@ class DownloadService {
         );
         final res = await _ffmpegTranscode(tempFile.path, finalFile.path);
         if (await tempFile.exists()) await tempFile.delete();
-        if (res.success && await finalFile.exists()) {
-          return finalFile;
-        }
-        lastError = _UnsupportedSourceException(
-          res.errorDetail ?? 'Audio conversion failed for downloaded stream.',
-        );
-      }
-
-      throw lastError ??
-          const _UnsupportedSourceException(
-            'Could not extract playable YouTube audio stream.',
+        if (!res.success || !await finalFile.exists()) {
+          throw _UnsupportedSourceException(
+            res.errorDetail ?? 'Audio conversion failed for downloaded stream.',
           );
-    } finally {
-      yt.close();
-    }
-  }
-
-  StreamInfo? _pickBestAudioStream(StreamManifest manifest) {
-    // 1. Prefer native MP4/AAC audio-only streams to skip transcoding altogether.
-    final nativeAacStreams = manifest.audioOnly
-        .where(
-          (s) =>
-              s.container == StreamContainer.mp4 &&
-              !s.audioCodec.toLowerCase().contains('opus'),
-        )
-        .toList();
-    if (nativeAacStreams.isNotEmpty) {
-      nativeAacStreams.sort((a, b) => b.bitrate.compareTo(a.bitrate));
-      return nativeAacStreams.first;
-    }
-
-    // 2. Otherwise highest-bitrate audio-only stream (e.g. WebM/Opus).
-    if (manifest.audioOnly.isNotEmpty) {
-      return manifest.audioOnly.withHighestBitrate();
-    }
-
-    // 3. Fallback to muxed stream.
-    if (manifest.muxed.isNotEmpty) {
-      return manifest.muxed.withHighestBitrate();
-    }
-
-    // 4. Fallback to HLS audio/muxed streams.
-    if (manifest.hls.isNotEmpty) {
-      final hlsAudio = manifest.hls.whereType<HlsAudioStreamInfo>().toList();
-      if (hlsAudio.isNotEmpty) {
-        hlsAudio.sort((a, b) => b.bitrate.compareTo(a.bitrate));
-        return hlsAudio.first;
-      }
-      return manifest.hls.first;
-    }
-
-    return null;
+        }
+        return finalFile;
+      },
+    );
   }
 
   Future<void> _streamYouTubeToFile({
@@ -577,6 +503,69 @@ class DownloadService {
             final progress = (receivedBytes / totalBytes).clamp(0.0, 0.95);
             await downloadDao.updateProgress(taskId, progress);
           }
+        }
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+  }
+
+  /// Fetches a stream in 512 KB HTTP Range slices so CDNs (including
+  /// `googlevideo.com`) cannot throttle or drop a single long-lived GET socket.
+  Future<void> _downloadInRangeChunks({
+    required String url,
+    required File destFile,
+    required int totalBytes,
+    required Map<String, String> headers,
+    required String taskId,
+    required CancelToken cancelToken,
+  }) async {
+    const chunkSize = 512 * 1024;
+    var offset = 0;
+    var lastReportedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    final sink = destFile.openWrite();
+
+    try {
+      while (offset < totalBytes) {
+        if (_cancelledTaskIds.contains(taskId) || cancelToken.isCancelled) {
+          throw const _CancelledException();
+        }
+
+        final end =
+            (offset + chunkSize - 1).clamp(offset, totalBytes - 1).toInt();
+        final response = await _dio.get<List<int>>(
+          url,
+          cancelToken: cancelToken,
+          options: Options(
+            responseType: ResponseType.bytes,
+            receiveTimeout: const Duration(seconds: 20),
+            headers: {
+              ...headers,
+              'Range': 'bytes=$offset-$end',
+            },
+            validateStatus: (s) => s == 200 || s == 206,
+          ),
+        );
+
+        final chunk = response.data ?? const <int>[];
+        if (chunk.isEmpty) break;
+        sink.add(chunk);
+        offset += chunk.length;
+
+        final now = DateTime.now();
+        if (now.difference(lastReportedAt).inMilliseconds >= 150 ||
+            offset >= totalBytes) {
+          lastReportedAt = now;
+          await downloadDao.updateProgress(
+            taskId,
+            (offset / totalBytes).clamp(0.0, 0.95),
+          );
+        }
+
+        // If server ignored Range and returned the full body in HTTP 200, stop cleanly.
+        if (response.statusCode == 200) {
+          break;
         }
       }
       await sink.flush();
@@ -833,6 +822,12 @@ class DownloadService {
     String inputPath,
     String outputPath,
   ) async {
+    if (!Platform.isAndroid && !Platform.isIOS && !Platform.isMacOS) {
+      return const FfmpegResult(
+        success: false,
+        errorDetail: 'FFmpeg plugin unavailable on this platform.',
+      );
+    }
     try {
       final session = await FFmpegKit.executeWithArguments([
         '-y',
@@ -870,6 +865,9 @@ class DownloadService {
   }
 
   static Future<Duration?> _defaultProbeDuration(String filePath) async {
+    if (!Platform.isAndroid && !Platform.isIOS && !Platform.isMacOS) {
+      return null;
+    }
     try {
       final session = await FFprobeKit.getMediaInformation(filePath);
       final info = session.getMediaInformation();

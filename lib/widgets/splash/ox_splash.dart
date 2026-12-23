@@ -1,11 +1,10 @@
-import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/ox_theme.dart';
 
-/// One-time cold-start "OX" wordmark -> vinyl disk morph splash animation (~2000ms).
+/// One-time cold-start "Ox" wordmark -> vinyl disk morph splash animation (~2000ms).
 class OxSplash extends StatefulWidget {
   const OxSplash({
     super.key,
@@ -28,13 +27,13 @@ class _OxSplashState extends State<OxSplash>
   /// Groove rings fade-in during second half of Frame 2.
   late final Animation<double> _grooveOpacity;
 
-  /// X travel & shrink toward the center of the emerging disk.
+  /// 'x' travel & shrink toward the center of the emerging disk.
   late final Animation<double> _xTravel;
 
-  /// Pulsing accent glow once X reaches center (Frame 3).
+  /// Pulsing accent glow once 'x' reaches center (Frame 3).
   late final Animation<double> _glowPulse;
 
-  /// Final settled flat center label with accent ring (Frame 4).
+  /// Final settled vinyl center label with spindle & accent ring (Frame 4).
   late final Animation<double> _labelSettle;
 
   bool _didNotifyComplete = false;
@@ -47,19 +46,19 @@ class _OxSplashState extends State<OxSplash>
       duration: const Duration(milliseconds: 2000),
     );
 
-    // Frame 1: 0.00 - 0.20 (0-400ms) static OX wordmark
-    // Frame 2: 0.20 - 0.55 (400-1100ms) O morphs to disk, X moves/shrinks to center
-    // Frame 3: 0.55 - 0.80 (1100-1600ms) glowing #E43415 center dot
-    // Frame 4: 0.80 - 1.00 (1600-2000ms) settles into flat #0D0D0D label + accent ring
+    // Frame 1: 0.00 - 0.22 (0-440ms) centered "Ox" wordmark matching native launch icon
+    // Frame 2: 0.22 - 0.56 (440-1120ms) O expands into pressed vinyl LP, x shrinks to center
+    // Frame 3: 0.56 - 0.80 (1120-1600ms) #E43415 power-on center glow pulse
+    // Frame 4: 0.80 - 1.00 (1600-2000ms) settles into vinyl center label + metallic spindle
 
     _morphProgress = TweenSequence<double>([
-      TweenSequenceItem(tween: ConstantTween<double>(0.0), weight: 20),
+      TweenSequenceItem(tween: ConstantTween<double>(0.0), weight: 22),
       TweenSequenceItem(
         tween: Tween<double>(begin: 0.0, end: 1.0)
             .chain(CurveTween(curve: Curves.easeInOutCubic)),
-        weight: 35,
+        weight: 34,
       ),
-      TweenSequenceItem(tween: ConstantTween<double>(1.0), weight: 45),
+      TweenSequenceItem(tween: ConstantTween<double>(1.0), weight: 44),
     ]).animate(_controller);
 
     _grooveOpacity = TweenSequence<double>([
@@ -67,27 +66,27 @@ class _OxSplashState extends State<OxSplash>
       TweenSequenceItem(
         tween: Tween<double>(begin: 0.0, end: 1.0)
             .chain(CurveTween(curve: Curves.easeOutCubic)),
-        weight: 27,
+        weight: 28,
       ),
-      TweenSequenceItem(tween: ConstantTween<double>(1.0), weight: 45),
+      TweenSequenceItem(tween: ConstantTween<double>(1.0), weight: 44),
     ]).animate(_controller);
 
     _xTravel = TweenSequence<double>([
-      TweenSequenceItem(tween: ConstantTween<double>(0.0), weight: 20),
+      TweenSequenceItem(tween: ConstantTween<double>(0.0), weight: 22),
       TweenSequenceItem(
         tween: Tween<double>(begin: 0.0, end: 1.0)
             .chain(CurveTween(curve: Curves.easeInOutCubic)),
-        weight: 35,
+        weight: 34,
       ),
-      TweenSequenceItem(tween: ConstantTween<double>(1.0), weight: 45),
+      TweenSequenceItem(tween: ConstantTween<double>(1.0), weight: 44),
     ]).animate(_controller);
 
     _glowPulse = TweenSequence<double>([
-      TweenSequenceItem(tween: ConstantTween<double>(0.0), weight: 55),
+      TweenSequenceItem(tween: ConstantTween<double>(0.0), weight: 56),
       TweenSequenceItem(
         tween: Tween<double>(begin: 0.0, end: 1.0)
             .chain(CurveTween(curve: Curves.easeOutCubic)),
-        weight: 13,
+        weight: 12,
       ),
       TweenSequenceItem(
         tween: Tween<double>(begin: 1.0, end: 0.65)
@@ -131,77 +130,98 @@ class _OxSplashState extends State<OxSplash>
     return ColoredBox(
       color: OxColors.background,
       child: Center(
-        child: AnimatedBuilder(
-          animation: _controller,
-          builder: (context, _) {
-            const canvasSize = 240.0;
-            const diskCenter = Offset(canvasSize / 2, canvasSize / 2);
+        child: Semantics(
+          label: 'Ox',
+          child: AnimatedBuilder(
+            animation: _controller,
+            builder: (context, _) {
+              const canvasSize = 240.0;
+              const diskCenter = Offset(canvasSize / 2, canvasSize / 2);
 
-            // In Frame 1, "O" sits slightly left of center and "X" slightly right of center.
-            const oStartCenter = Offset(canvasSize / 2 - 26, canvasSize / 2);
-            const xStartCenter = Offset(canvasSize / 2 + 28, canvasSize / 2);
+              // Frame 1 aligns optical "Ox" lockup matching native launch_background.xml.
+              const oStartCenter = Offset(canvasSize / 2 - 24, canvasSize / 2);
+              const xStartCenter = Offset(canvasSize / 2 + 26, canvasSize / 2 + 8);
 
-            final xCurrentPos = Offset.lerp(
-              xStartCenter,
-              diskCenter,
-              _xTravel.value,
-            )!;
-            final xScale = lerpDouble(1.0, 0.22, _xTravel.value)!;
-            final xOpacity = (1.0 - (_glowPulse.value * 1.4)).clamp(0.0, 1.0) *
-                (1.0 - _labelSettle.value);
+              final xCurrentPos = Offset.lerp(
+                xStartCenter,
+                diskCenter,
+                _xTravel.value,
+              )!;
+              final xScale = lerpDouble(1.0, 0.24, _xTravel.value)!;
+              final xOpacity = (1.0 - (_glowPulse.value * 1.4)).clamp(0.0, 1.0) *
+                  (1.0 - _labelSettle.value);
 
-            return SizedBox(
-              width: canvasSize,
-              height: canvasSize,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  CustomPaint(
-                    size: const Size(canvasSize, canvasSize),
-                    painter: _OxVinylMorphPainter(
-                      morph: _morphProgress.value,
-                      grooveOpacity: _grooveOpacity.value,
-                      glow: _glowPulse.value,
-                      settle: _labelSettle.value,
-                      oStartCenter: oStartCenter,
-                      diskCenter: diskCenter,
+              return SizedBox(
+                width: canvasSize,
+                height: canvasSize,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    CustomPaint(
+                      size: const Size(canvasSize, canvasSize),
+                      painter: _OxVinylMorphPainter(
+                        morph: _morphProgress.value,
+                        grooveOpacity: _grooveOpacity.value,
+                        glow: _glowPulse.value,
+                        settle: _labelSettle.value,
+                        oStartCenter: oStartCenter,
+                        diskCenter: diskCenter,
+                      ),
                     ),
-                  ),
-                  if (xOpacity > 0.01)
-                    Positioned(
-                      left: xCurrentPos.dx - 24,
-                      top: xCurrentPos.dy - 28,
-                      child: Transform.scale(
-                        scale: xScale,
-                        child: Opacity(
-                          opacity: xOpacity,
-                          child: const SizedBox(
-                            width: 48,
-                            height: 56,
-                            child: Center(
-                              child: Text(
-                                'X',
-                                style: TextStyle(
-                                  color: OxColors.textPrimary,
-                                  fontSize: 46,
-                                  fontWeight: FontWeight.w200,
-                                  height: 1.0,
-                                  letterSpacing: 0,
-                                ),
-                              ),
+                    if (xOpacity > 0.01)
+                      Positioned(
+                        left: xCurrentPos.dx - 18,
+                        top: xCurrentPos.dy - 18,
+                        child: Transform.scale(
+                          scale: xScale,
+                          child: Opacity(
+                            opacity: xOpacity,
+                            child: CustomPaint(
+                              size: const Size(36, 36),
+                              painter: const _GeometricXGlyphPainter(),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                ],
-              ),
-            );
-          },
+                  ],
+                ),
+              );
+            },
+          ),
         ),
       ),
     );
   }
+}
+
+class _GeometricXGlyphPainter extends CustomPainter {
+  const _GeometricXGlyphPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final cx = size.width / 2.0;
+    final cy = size.height / 2.0;
+    final half = size.width * 0.34;
+    final paint = Paint()
+      ..color = OxColors.textPrimary
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4.2
+      ..strokeCap = StrokeCap.round;
+
+    canvas.drawLine(
+      Offset(cx - half, cy - half),
+      Offset(cx + half, cy + half),
+      paint,
+    );
+    canvas.drawLine(
+      Offset(cx + half, cy - half),
+      Offset(cx - half, cy + half),
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class _OxVinylMorphPainter extends CustomPainter {
@@ -224,92 +244,110 @@ class _OxVinylMorphPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final center = Offset.lerp(oStartCenter, diskCenter, morph)!;
-    final halfW = lerpDouble(18.0, 92.0, morph)!;
-    final halfH = lerpDouble(22.0, 92.0, morph)!;
-    final cornerRadius = lerpDouble(18.0, 92.0, morph)!;
+    final radius = lerpDouble(22.0, 96.0, morph)!;
 
-    final outerRect = Rect.fromCenter(
-      center: center,
-      width: halfW * 2,
-      height: halfH * 2,
-    );
-    final outerRRect = RRect.fromRectAndRadius(
-      outerRect,
-      Radius.circular(cornerRadius),
-    );
-
-    // Build path for the O -> Disk silhouette.
-    final diskPath = Path()..addRRect(outerRRect);
-
-    // Fill fades from transparent (hollow letterform) to #0D0D0D vinyl silhouette.
+    // Pressed black disc interior fades in as "O" expands into a real vinyl disk.
     if (morph > 0.02) {
-      final fillPaint = Paint()
-        ..color = OxColors.surface.withValues(alpha: morph)
-        ..style = PaintingStyle.fill;
-      canvas.drawPath(diskPath, fillPaint);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()..color = const Color(0xFF0A0A0A).withValues(alpha: morph),
+      );
     }
 
-    // Outer stroke transitions from #F5F5F5 thin letterform to subtle disk rim.
+    // Frame 1 "O" center accent dot fades out cleanly as "x" enters the center.
+    final initialDotOpacity = (1.0 - (morph * 2.2)).clamp(0.0, 1.0);
+    if (initialDotOpacity > 0.01) {
+      canvas.drawCircle(
+        center,
+        5.0,
+        Paint()..color = OxColors.accent.withValues(alpha: initialDotOpacity),
+      );
+    }
+
+    // Outer stroke transitions from crisp white "O" ring to dark beveled vinyl lip.
     final rimColor = Color.lerp(
       OxColors.textPrimary,
-      const Color(0xFF2B2B2B),
+      const Color(0xFF282828),
       morph,
     )!;
-    final strokePaint = Paint()
-      ..color = rimColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = lerpDouble(2.4, 1.4, morph)!;
-    canvas.drawPath(diskPath, strokePaint);
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..color = rimColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = lerpDouble(4.6, 1.6, morph)!,
+    );
 
-    // Concentric vinyl groove rings fading in during Frame 2.
+    // Subtle concentric vinyl micro-grooves fading in during Frame 2.
     if (grooveOpacity > 0.01) {
-      const radiiFractions = [0.84, 0.70, 0.56, 0.42];
-      for (final frac in radiiFractions) {
-        final groovePaint = Paint()
-          ..color = const Color(0xFF2E2E2E).withValues(alpha: 0.75 * grooveOpacity)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.9;
-        canvas.drawCircle(center, halfW * frac, groovePaint);
+      const grooveCount = 16;
+      for (var i = 0; i < grooveCount; i++) {
+        final frac = 0.44 + (i / (grooveCount - 1)) * 0.50;
+        canvas.drawCircle(
+          center,
+          radius * frac,
+          Paint()
+            ..color = const Color(0xFF202020).withValues(alpha: 0.75 * grooveOpacity)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.75,
+        );
       }
     }
 
-    // Frame 3: glowing circular #E43415 "power-on" dot at center.
+    // Frame 3: glowing circular #E43415 power-on dot at center.
     if (glow > 0.01) {
       final glowRadius = 13.0 + (glow * 3.0);
-      final haloPaint = Paint()
-        ..color = OxColors.accent.withValues(alpha: 0.42 * glow)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 18);
-      canvas.drawCircle(diskCenter, glowRadius * 1.45, haloPaint);
+      canvas.drawCircle(
+        diskCenter,
+        glowRadius * 1.45,
+        Paint()
+          ..color = OxColors.accent.withValues(alpha: 0.42 * glow)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 18),
+      );
 
-      final coreGlowPaint = Paint()
-        ..shader = RadialGradient(
-          colors: [
-            OxColors.textPrimary.withValues(alpha: 0.85 * glow),
-            OxColors.accent.withValues(alpha: glow),
-            OxColors.accent.withValues(alpha: 0.1 * glow),
-          ],
-        ).createShader(Rect.fromCircle(center: diskCenter, radius: glowRadius));
-      canvas.drawCircle(diskCenter, glowRadius, coreGlowPaint);
+      canvas.drawCircle(
+        diskCenter,
+        glowRadius,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              OxColors.textPrimary.withValues(alpha: 0.85 * glow),
+              OxColors.accent.withValues(alpha: glow),
+              OxColors.accent.withValues(alpha: 0.1 * glow),
+            ],
+          ).createShader(Rect.fromCircle(center: diskCenter, radius: glowRadius)),
+      );
     }
 
-    // Frame 4: settled flat #0D0D0D vinyl center label with thin #E43415 accent ring.
+    // Frame 4: settled LP center label (#0D0D0D + #E43415 accent ring + brushed spindle).
     if (settle > 0.01) {
-      final labelRadius = lerpDouble(14.0, 26.0, settle)!;
-      final labelFill = Paint()
-        ..color = OxColors.surface.withValues(alpha: settle)
-        ..style = PaintingStyle.fill;
-      canvas.drawCircle(diskCenter, labelRadius, labelFill);
+      final labelRadius = lerpDouble(16.0, 38.0, settle)!;
+      canvas.drawCircle(
+        diskCenter,
+        labelRadius,
+        Paint()
+          ..color = OxColors.surface.withValues(alpha: settle)
+          ..style = PaintingStyle.fill,
+      );
 
-      final accentRing = Paint()
-        ..color = OxColors.accent.withValues(alpha: settle)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6;
-      canvas.drawCircle(diskCenter, labelRadius, accentRing);
+      canvas.drawCircle(
+        diskCenter,
+        labelRadius,
+        Paint()
+          ..color = OxColors.accent.withValues(alpha: settle)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
 
-      final spindle = Paint()
-        ..color = OxColors.textPrimary.withValues(alpha: settle * 0.9)
-        ..style = PaintingStyle.fill;
-      canvas.drawCircle(diskCenter, math.max(2.5, 3.0 * settle), spindle);
+      canvas.drawCircle(
+        diskCenter,
+        4.0 * settle,
+        Paint()
+          ..color = Color.lerp(OxColors.textSecondary, OxColors.textPrimary, settle)!
+              .withValues(alpha: settle),
+      );
     }
   }
 

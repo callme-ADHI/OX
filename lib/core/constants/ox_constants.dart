@@ -27,6 +27,12 @@ class OxConstants {
   static const double miniPlayerBottomOffset = 78.0;
   static const double listBottomClearance = 164.0;
 
+  /// Optional static remote config URL holding updated YouTube client contexts.
+  /// Update `extractor_config.json` in the repo to adjust client params without
+  /// shipping an app update; extraction itself still executes 100% on-device.
+  static const String remoteExtractorConfigUrl =
+      'https://raw.githubusercontent.com/callme-ADHI/OX/main/extractor_config.json';
+
   /// Page indices corresponding to the 6 radial destinations.
   static const int pageHome = 0;
   static const int pageAllSongs = 1;

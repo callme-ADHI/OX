@@ -125,7 +125,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
 
                               const Spacer(flex: 2),
 
-                              // Gesture-only Vinyl Disk: tap to play/pause, swipe L/R to skip,
+                              // Gesture-only realistic Vinyl Disk: tap to play/pause, swipe L/R to skip,
                               // rotate smoothly to scrub forward/back.
                               if (song != null)
                                 VinylDisk(
@@ -133,6 +133,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
                                   albumArtUrl: song.artworkPath,
                                   isPlaying: playback.isPlaying,
                                   currentPosition: displayPosition,
+                                  duration: totalDuration,
                                   hapticsEnabled: profile.hapticsEnabled,
                                   size: diskSize,
                                   onSeekRelative: (delta) => service.seekRelative(
@@ -187,7 +188,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
 
                               const SizedBox(height: 22),
 
-                              // Non-interactive accent progress indicator synced with disk rotation.
+                              // Non-interactive accent progress line synced with playback.
                               ClipRRect(
                                 borderRadius: BorderRadius.circular(2),
                                 child: LinearProgressIndicator(

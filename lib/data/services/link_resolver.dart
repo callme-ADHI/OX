@@ -9,6 +9,7 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/resolved_link.dart';
 import 'audio_query_service.dart';
+import 'youtube_extractor.dart';
 
 const _uuid = Uuid();
 
@@ -212,7 +213,13 @@ class LinkResolver {
     Uri uri, {
     required bool isPlaylist,
   }) async {
-    final yt = _youtubeFactory();
+    YoutubeExplode? yt;
+    try {
+      yt = _youtubeFactory();
+    } catch (_) {
+      yt = null;
+    }
+
     try {
       final fallbackVideoId = extractYouTubeVideoId(uri);
 
@@ -220,46 +227,48 @@ class LinkResolver {
         final listParam = uri.queryParameters['list'];
         if (listParam != null && listParam.isNotEmpty) {
           String playlistTitle = 'YouTube Playlist';
-          try {
-            final playlist = await yt.playlists
-                .get(listParam)
-                .timeout(const Duration(seconds: 12));
-            if (playlist.title.trim().isNotEmpty) {
-              playlistTitle = playlist.title.trim();
+          if (yt != null) {
+            try {
+              final playlist = await yt.playlists
+                  .get(listParam)
+                  .timeout(const Duration(seconds: 12));
+              if (playlist.title.trim().isNotEmpty) {
+                playlistTitle = playlist.title.trim();
+              }
+            } catch (_) {
+              // Keep default title; playlist items may still load below.
             }
-          } catch (_) {
-            // Keep default title; playlist items may still load below.
-          }
 
-          try {
-            final videos = await yt.playlists
-                .getVideos(listParam)
-                .take(100)
-                .toList()
-                .timeout(const Duration(seconds: 20));
-            if (videos.isNotEmpty) {
-              final items = videos
-                  .map(
-                    (v) => _videoToMeta(
-                      videoId: v.id.value,
-                      sourceUrl: v.url,
-                      rawTitle: v.title,
-                      author: v.author,
-                      duration: v.duration,
-                      thumbnailUrl: v.thumbnails.highResUrl,
-                    ),
-                  )
-                  .toList();
-              return ResolvedLink(
-                type: ResolvedLinkType.playlist,
-                source: LinkSource.youtube,
-                originalUrl: uri.toString(),
-                playlistTitle: playlistTitle,
-                items: items,
-              );
+            try {
+              final videos = await yt.playlists
+                  .getVideos(listParam)
+                  .take(100)
+                  .toList()
+                  .timeout(const Duration(seconds: 20));
+              if (videos.isNotEmpty) {
+                final items = videos
+                    .map(
+                      (v) => _videoToMeta(
+                        videoId: v.id.value,
+                        sourceUrl: v.url,
+                        rawTitle: v.title,
+                        author: v.author,
+                        duration: v.duration,
+                        thumbnailUrl: v.thumbnails.highResUrl,
+                      ),
+                    )
+                    .toList();
+                return ResolvedLink(
+                  type: ResolvedLinkType.playlist,
+                  source: LinkSource.youtube,
+                  originalUrl: uri.toString(),
+                  playlistTitle: playlistTitle,
+                  items: items,
+                );
+              }
+            } catch (_) {
+              // Fall through to Innertube JSON playlist lookup below.
             }
-          } catch (_) {
-            // Fall through to Innertube JSON playlist lookup below.
           }
 
           final innertubePlaylist = await _resolveYouTubePlaylistInnertube(
@@ -280,6 +289,9 @@ class LinkResolver {
       }
 
       try {
+        if (yt == null) {
+          throw Exception('YoutubeExplode unavailable');
+        }
         final video = await yt.videos
             .get(fallbackVideoId)
             .timeout(const Duration(seconds: 15));
@@ -325,7 +337,7 @@ class LinkResolver {
         message: 'YouTube lookup failed: $e',
       );
     } finally {
-      yt.close();
+      yt?.close();
     }
   }
 
@@ -333,59 +345,75 @@ class LinkResolver {
     String videoId, {
     required String originalUrl,
   }) async {
-    try {
-      final payload = Map<String, dynamic>.from(
-        YoutubeApiClient.androidVr.payload,
-      )..['videoId'] = videoId;
-      final res = await _dio.post<dynamic>(
-        YoutubeApiClient.androidVr.apiUrl,
-        data: payload,
-        options: Options(
-          headers: {
-            'Content-Type': 'application/json',
-            ...YoutubeApiClient.androidVr.headers,
-          },
-          validateStatus: (s) => s != null && s < 400,
-        ),
-      );
-      final Map<String, dynamic> map = res.data is Map<String, dynamic>
-          ? res.data as Map<String, dynamic>
-          : json.decode(res.data.toString()) as Map<String, dynamic>;
-      final details = map['videoDetails'];
-      if (details is! Map<String, dynamic>) return null;
-      final rawTitle = details['title']?.toString().trim();
-      if (rawTitle == null || rawTitle.isEmpty) return null;
-
-      final author = details['author']?.toString() ?? 'YouTube';
-      final secs = int.tryParse(details['lengthSeconds']?.toString() ?? '');
-      final thumbs = (details['thumbnail'] as Map<String, dynamic>?)?['thumbnails'];
-      String thumb = 'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
-      if (thumbs is List && thumbs.isNotEmpty) {
-        final lastThumb = thumbs.last;
-        if (lastThumb is Map && lastThumb['url'] != null) {
-          thumb = lastThumb['url'].toString();
-        }
-      }
-
-      final watchUrl = 'https://www.youtube.com/watch?v=$videoId';
-      return ResolvedLink(
-        type: ResolvedLinkType.single,
-        source: LinkSource.youtube,
-        originalUrl: originalUrl,
-        items: [
-          _videoToMeta(
-            videoId: videoId,
-            sourceUrl: watchUrl,
-            rawTitle: rawTitle,
-            author: author,
-            duration: (secs != null && secs > 0) ? Duration(seconds: secs) : null,
-            thumbnailUrl: thumb,
+    final clients = [
+      OxYoutubeClients.iosProducer,
+      YoutubeApiClient.androidSdkless,
+      OxYoutubeClients.androidLatest,
+      OxYoutubeClients.iosLatest,
+      OxYoutubeClients.androidVrLatest,
+      YoutubeApiClient.ios,
+    ];
+    for (final client in clients) {
+      try {
+        final payload = Map<String, dynamic>.from(client.payload)
+          ..['videoId'] = videoId
+          ..putIfAbsent('contentCheckOk', () => true)
+          ..putIfAbsent('racyCheckOk', () => true);
+        final res = await _dio.post<dynamic>(
+          client.apiUrl,
+          data: payload,
+          options: Options(
+            sendTimeout: const Duration(seconds: 5),
+            receiveTimeout: const Duration(seconds: 6),
+            headers: {
+              'Content-Type': 'application/json',
+              ...client.headers,
+            },
+            validateStatus: (s) => s != null && s < 400,
           ),
-        ],
-      );
-    } catch (_) {
-      return null;
+        );
+        final Map<String, dynamic> map = res.data is Map<String, dynamic>
+            ? res.data as Map<String, dynamic>
+            : json.decode(res.data.toString()) as Map<String, dynamic>;
+        final details = map['videoDetails'];
+        if (details is! Map<String, dynamic>) continue;
+        final rawTitle = details['title']?.toString().trim();
+        if (rawTitle == null || rawTitle.isEmpty) continue;
+
+        final author = details['author']?.toString() ?? 'YouTube';
+        final secs = int.tryParse(details['lengthSeconds']?.toString() ?? '');
+        final thumbs =
+            (details['thumbnail'] as Map<String, dynamic>?)?['thumbnails'];
+        String thumb = 'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
+        if (thumbs is List && thumbs.isNotEmpty) {
+          final lastThumb = thumbs.last;
+          if (lastThumb is Map && lastThumb['url'] != null) {
+            thumb = lastThumb['url'].toString();
+          }
+        }
+
+        final watchUrl = 'https://www.youtube.com/watch?v=$videoId';
+        return ResolvedLink(
+          type: ResolvedLinkType.single,
+          source: LinkSource.youtube,
+          originalUrl: originalUrl,
+          items: [
+            _videoToMeta(
+              videoId: videoId,
+              sourceUrl: watchUrl,
+              rawTitle: rawTitle,
+              author: author,
+              duration:
+                  (secs != null && secs > 0) ? Duration(seconds: secs) : null,
+              thumbnailUrl: thumb,
+            ),
+          ],
+        );
+      } catch (_) {
+        // Try next client context.
+      }
     }
+    return null;
   }
 
   Future<ResolvedLink?> _resolveYouTubePlaylistInnertube(
@@ -423,38 +451,113 @@ class LinkResolver {
 
       String playlistTitle = fallbackTitle;
       final headerTitles = <String>[];
-      final renderers = <Map<String, dynamic>>[];
-      _collectPlaylistNodes(data, renderers, headerTitles);
+      final legacyRenderers = <Map<String, dynamic>>[];
+      final lockups = <Map<String, dynamic>>[];
+      _collectPlaylistNodes(data, legacyRenderers, lockups, headerTitles);
       if (headerTitles.isNotEmpty) {
         playlistTitle = headerTitles.first;
       }
 
       final seenIds = <String>{};
       final items = <ResolvedTrackMeta>[];
-      for (final r in renderers) {
-        final vid = r['videoId']?.toString();
-        if (vid == null || vid.isEmpty || !seenIds.add(vid)) continue;
-        final rawTitle = _extractInnertubeText(r['title']) ?? 'YouTube Audio';
-        final author = _extractInnertubeText(r['shortBylineText']) ??
-            _extractInnertubeText(r['longBylineText']) ??
-            'YouTube';
-        final secs = int.tryParse(r['lengthSeconds']?.toString() ?? '');
-        String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
-        final thumbList = (r['thumbnail'] as Map?)?['thumbnails'];
-        if (thumbList is List && thumbList.isNotEmpty && thumbList.last is Map) {
-          thumb = (thumbList.last as Map)['url']?.toString() ?? thumb;
+
+      for (final lockup in lockups) {
+        final vid = lockup['contentId']?.toString();
+        if (vid == null ||
+            vid.length != 11 ||
+            !seenIds.add(vid)) {
+          continue;
         }
+        final lockupMeta =
+            (lockup['metadata'] as Map?)?['lockupMetadataViewModel'] as Map?;
+        final rawTitle =
+            (lockupMeta?['title'] as Map?)?['content']?.toString().trim() ??
+                'YouTube Audio';
+
+        String author = 'YouTube';
+        final rows = ((lockupMeta?['metadata']
+                as Map?)?['contentMetadataViewModel'] as Map?)?['metadataRows'];
+        if (rows is List && rows.isNotEmpty && rows.first is Map) {
+          final parts = (rows.first as Map)['metadataParts'];
+          if (parts is List && parts.isNotEmpty && parts.first is Map) {
+            final text = ((parts.first as Map)['text'] as Map?)?['content']
+                ?.toString()
+                .trim();
+            if (text != null && text.isNotEmpty) {
+              author = text;
+            }
+          }
+        }
+
+        Duration? duration;
+        String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
+        final thumbVm =
+            (lockup['contentImage'] as Map?)?['thumbnailViewModel'] as Map?;
+        final sources = (thumbVm?['image'] as Map?)?['sources'];
+        if (sources is List && sources.isNotEmpty && sources.last is Map) {
+          thumb = (sources.last as Map)['url']?.toString() ?? thumb;
+        }
+        final overlays = thumbVm?['overlays'];
+        if (overlays is List) {
+          for (final ov in overlays) {
+            if (ov is! Map) continue;
+            final badges =
+                (ov['thumbnailBottomOverlayViewModel'] as Map?)?['badges'];
+            if (badges is List && badges.isNotEmpty && badges.first is Map) {
+              final badgeText = ((badges.first as Map)['thumbnailBadgeViewModel']
+                      as Map?)?['text']
+                  ?.toString();
+              final parsedDur = _parseColonDuration(badgeText);
+              if (parsedDur != null) {
+                duration = parsedDur;
+                break;
+              }
+            }
+          }
+        }
+
         items.add(
           _videoToMeta(
             videoId: vid,
             sourceUrl: 'https://www.youtube.com/watch?v=$vid',
             rawTitle: rawTitle,
             author: author,
-            duration: (secs != null && secs > 0) ? Duration(seconds: secs) : null,
+            duration: duration,
             thumbnailUrl: thumb,
           ),
         );
         if (items.length >= 100) break;
+      }
+
+      if (items.length < 100) {
+        for (final r in legacyRenderers) {
+          final vid = r['videoId']?.toString();
+          if (vid == null || vid.isEmpty || !seenIds.add(vid)) continue;
+          final rawTitle = _extractInnertubeText(r['title']) ?? 'YouTube Audio';
+          final author = _extractInnertubeText(r['shortBylineText']) ??
+              _extractInnertubeText(r['longBylineText']) ??
+              'YouTube';
+          final secs = int.tryParse(r['lengthSeconds']?.toString() ?? '');
+          String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
+          final thumbList = (r['thumbnail'] as Map?)?['thumbnails'];
+          if (thumbList is List &&
+              thumbList.isNotEmpty &&
+              thumbList.last is Map) {
+            thumb = (thumbList.last as Map)['url']?.toString() ?? thumb;
+          }
+          items.add(
+            _videoToMeta(
+              videoId: vid,
+              sourceUrl: 'https://www.youtube.com/watch?v=$vid',
+              rawTitle: rawTitle,
+              author: author,
+              duration:
+                  (secs != null && secs > 0) ? Duration(seconds: secs) : null,
+              thumbnailUrl: thumb,
+            ),
+          );
+          if (items.length >= 100) break;
+        }
       }
 
       if (items.isEmpty) return null;
@@ -473,6 +576,7 @@ class LinkResolver {
   static void _collectPlaylistNodes(
     dynamic node,
     List<Map<String, dynamic>> renderers,
+    List<Map<String, dynamic>> lockups,
     List<String> titles,
   ) {
     if (node is Map) {
@@ -481,18 +585,44 @@ class LinkResolver {
         final title = _extractInnertubeText(header['title']);
         if (title != null && title.isNotEmpty) titles.add(title);
       }
+      final pageHeader = node['pageHeaderRenderer'];
+      if (pageHeader is Map) {
+        final pageTitle = pageHeader['pageTitle']?.toString().trim();
+        if (pageTitle != null && pageTitle.isNotEmpty) titles.add(pageTitle);
+      }
+      final metaRenderer = node['playlistMetadataRenderer'];
+      if (metaRenderer is Map) {
+        final t = metaRenderer['title']?.toString().trim();
+        if (t != null && t.isNotEmpty) titles.add(t);
+      }
+      final lv = node['lockupViewModel'];
+      if (lv is Map) {
+        lockups.add(Map<String, dynamic>.from(lv));
+      }
       final vr = node['playlistVideoRenderer'] ?? node['playlistPanelVideoRenderer'];
       if (vr is Map) {
         renderers.add(Map<String, dynamic>.from(vr));
       }
       for (final value in node.values) {
-        _collectPlaylistNodes(value, renderers, titles);
+        _collectPlaylistNodes(value, renderers, lockups, titles);
       }
     } else if (node is List) {
       for (final item in node) {
-        _collectPlaylistNodes(item, renderers, titles);
+        _collectPlaylistNodes(item, renderers, lockups, titles);
       }
     }
+  }
+
+  static Duration? _parseColonDuration(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final parts = raw.trim().split(':');
+    if (parts.length < 2 || parts.length > 3) return null;
+    final nums = parts.map((p) => int.tryParse(p.trim())).toList();
+    if (nums.any((n) => n == null)) return null;
+    if (nums.length == 2) {
+      return Duration(minutes: nums[0]!, seconds: nums[1]!);
+    }
+    return Duration(hours: nums[0]!, minutes: nums[1]!, seconds: nums[2]!);
   }
 
   static String? _extractInnertubeText(dynamic node) {
@@ -575,7 +705,11 @@ class LinkResolver {
     try {
       final headResponse = await _dio.headUri(
         uri,
-        options: Options(validateStatus: (s) => s != null && s < 400),
+        options: Options(
+          sendTimeout: const Duration(seconds: 8),
+          receiveTimeout: const Duration(seconds: 8),
+          validateStatus: (s) => s != null && s < 400,
+        ),
       );
       final contentType =
           headResponse.headers.value(Headers.contentTypeHeader)?.toLowerCase() ??

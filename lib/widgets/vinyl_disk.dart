@@ -30,7 +30,14 @@ class _VinylPanGestureRecognizer extends PanGestureRecognizer {
   }
 }
 
-/// Standalone, reusable vintage vinyl turntable platter widget for Ox.
+/// Standalone, reusable realistic vinyl turntable platter widget for Ox.
+///
+/// Renders a physical 12-inch pressed micro-groove LP record with:
+/// - Rotating grooved vinyl surface + track divider bands + dead-wax run-out
+/// - Rotating center LP record label showcasing album art (or an etched Ox
+///   pressing label fallback) with concentric stamper indent
+/// - Stationary anisotropic "bow-tie" vinyl light reflection across the grooves
+/// - Stationary machined steel center turntable spindle pin
 ///
 /// Gesture-driven and decoupled from `PlayerService`:
 /// - **Tap (<10px, <=220ms)**: emits [onTogglePlay] + single medium haptic pulse.
@@ -38,7 +45,7 @@ class _VinylPanGestureRecognizer extends PanGestureRecognizer {
 ///   [onSkipPrevious] (right) + 400ms platter swap animation + double medium haptic.
 /// - **Rotational drag**: tracks finger angle relative to platter center using
 ///   wraparound-corrected `atan2` deltas, rotating the platter 1:1 with the
-///   finger and emitting [onSeekRelative] using the shared [degreesPerSecond] rate.
+///   finger and emitting [onSeekRelative] using [degreesPerSecond] (`360° / 30s`).
 /// - **Ticks**: emits `HapticFeedback.selectionClick()` every 6° (60 ticks/rev)
 ///   during both automatic playback spin and manual rotational seeking when
 ///   [hapticsEnabled] is true.
@@ -49,6 +56,7 @@ class VinylDisk extends StatefulWidget {
     required this.isPlaying,
     required this.currentPosition,
     required this.onSeekRelative,
+    this.duration = Duration.zero,
     this.onTogglePlay,
     this.onSkipNext,
     this.onSkipPrevious,
@@ -56,7 +64,6 @@ class VinylDisk extends StatefulWidget {
     this.albumArt,
     this.albumArtUrl,
     this.size = 290,
-    this.showTonearm = true,
   });
 
   /// Shared rotation rate for both automatic playback spin and manual seeking:
@@ -74,48 +81,24 @@ class VinylDisk extends StatefulWidget {
   static const double _disambiguationDistancePx = 22.0;
   static const int _tapMaxDurationMs = 220;
 
-  /// Unique key for the active track, used to detect track changes.
   final String songId;
-
-  /// Whether playback is currently active.
   final bool isPlaying;
-
-  /// Current playback position of the active track.
   final Duration currentPosition;
-
-  /// Optional explicit image provider for album art.
+  final Duration duration;
   final ImageProvider? albumArt;
-
-  /// Optional file path or HTTP/HTTPS URL for album art when [albumArt] is omitted.
   final String? albumArtUrl;
-
-  /// Emitted during manual rotation drag. Positive = forward (clockwise).
   final ValueChanged<Duration> onSeekRelative;
-
-  /// Emitted on single tap inside the disk.
   final VoidCallback? onTogglePlay;
-
-  /// Emitted on fast horizontal swipe left (`vx < -300 px/s`).
   final VoidCallback? onSkipNext;
-
-  /// Emitted on fast horizontal swipe right (`vx > +300 px/s`).
   final VoidCallback? onSkipPrevious;
-
-  /// Mirrors `profileProvider.hapticsEnabled`. Disables all disk haptics when false.
   final bool hapticsEnabled;
-
-  /// Diameter of the vinyl platter in logical pixels.
   final double size;
-
-  /// Whether to draw the decorative static tonearm at the upper-right edge.
-  final bool showTonearm;
 
   @override
   State<VinylDisk> createState() => _VinylDiskState();
 }
 
 class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
-  /// Spin duration derived directly from [VinylDisk.degreesPerSecond] (30s / 360°).
   static final Duration _spinCycleDuration = Duration(
     milliseconds: ((360.0 / VinylDisk.degreesPerSecond) * 1000.0).round(),
   );
@@ -124,20 +107,13 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
   late final AnimationController _decelController;
   late final AnimationController _swapController;
 
-  /// Canonical platter angle in degrees [0, 360), shared between visual rendering,
-  /// automatic playback rotation, pause deceleration, and manual seek math.
   double _currentAngleDegrees = 0.0;
   double _lastSpinValue = 0.0;
   double _lastDecelValue = 0.0;
   bool _suppressControllerTicks = false;
-
-  /// Remainder-preserving counter accumulating rotated degrees across both spin and drag.
   double _degreesSinceLastTick = 0.0;
-
-  /// Sub-millisecond residual seek degrees preserved across dense touch frames.
   double _pendingSeekDegrees = 0.0;
 
-  // Gesture state machine fields.
   _DiskGestureMode _gestureMode = _DiskGestureMode.none;
   bool _isPanActive = false;
   Offset? _pointerDownPos;
@@ -188,8 +164,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
 
     if (oldWidget.songId != widget.songId) {
       _pendingArt = _resolveArtProvider(widget.albumArt, widget.albumArtUrl);
-      // If a swipe gesture already kicked off the swap-out phase, let it continue
-      // smoothly into the new art without snapping back to frame 0.
       if (_swapController.isAnimating && _swapController.value < 0.5) {
         _swappedInCurrentTransition = false;
       } else if (_swapController.isAnimating && _swapController.value >= 0.5) {
@@ -243,8 +217,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
 
   void _startSpin() {
     _decelController.stop();
-    // Keep _currentAngleDegrees untouched so spin resumes seamlessly from the
-    // exact angle where pause or manual drag left off.
     _suppressControllerTicks = true;
     _spinController.value = 0.0;
     _lastSpinValue = 0.0;
@@ -271,8 +243,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
   void _applyRotationDelta(double deltaDegrees) {
     _currentAngleDegrees = _normalize360(_currentAngleDegrees + deltaDegrees);
 
-    // Track magnitude regardless of spin direction and fire one tick every 6°,
-    // preserving the remainder so ticks stay evenly spaced across varying speeds.
     _degreesSinceLastTick += deltaDegrees.abs();
     while (_degreesSinceLastTick >= VinylDisk.degreesPerTick) {
       _degreesSinceLastTick -= VinylDisk.degreesPerTick;
@@ -291,7 +261,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
     final current = _spinController.value;
     var deltaNorm = current - _lastSpinValue;
     if (deltaNorm < 0.0) {
-      // Handle linear controller repeat cycle wraparound (1.0 -> 0.0).
       deltaNorm += 1.0;
     }
     _lastSpinValue = current;
@@ -308,7 +277,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
     final deltaFraction = eased - _lastDecelValue;
     _lastDecelValue = eased;
 
-    // Smooth ~6° inertia coast over 400ms simulating turntable platter mass.
     final deltaDegrees = deltaFraction * 6.0;
     if (deltaDegrees > 0.0) {
       _applyRotationDelta(deltaDegrees);
@@ -323,7 +291,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
     setState(() {});
   }
 
-  /// Computes touch point angle relative to disk center in degrees (-180..+180].
   double _touchAngleDegrees(Offset globalPosition) {
     final renderBox =
         _diskKey.currentContext?.findRenderObject() as RenderBox?;
@@ -430,12 +397,10 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
 
       if (isDominantlyHorizontal &&
           speedPxPerSec >= VinylDisk.swipeVelocityThreshold) {
-        // Fast horizontal gesture across the disk -> commit exclusively to swipe skip.
         _gestureMode = _DiskGestureMode.swipe;
         return;
       }
 
-      // Tangential / circular or slow drag -> commit exclusively to rotational seeking.
       _gestureMode = _DiskGestureMode.rotate;
       _processRotateStep(details.globalPosition);
       return;
@@ -462,7 +427,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
 
     if (deltaAngle == 0.0) return;
 
-    // Rotate disk visuals 1:1 with the finger and emit 6° tick haptics.
     _applyRotationDelta(deltaAngle);
 
     // Map degrees to time via the shared degreesPerSecond constant (360° / 30s = 12°/s).
@@ -485,7 +449,6 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
         totalDelta.dx.abs() > totalDelta.dy.abs() * 1.35;
     final vx = details.velocity.pixelsPerSecond.dx;
 
-    // Handle short tangential micro-drags (10px–22px) cleanly on lift if undecided.
     if (mode == _DiskGestureMode.undecided &&
         !isDominantlyHorizontal &&
         endPos != null &&
@@ -539,6 +502,7 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     final platterSize = widget.size;
+    final labelDiameter = platterSize * 0.45;
 
     // 400ms track-change swap animation: 0–200ms out (1.0 -> 0.8), 200–400ms in (0.8 -> 1.0).
     double swapScale = 1.0;
@@ -559,117 +523,120 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
     return Semantics(
       label: 'Vinyl platter',
       value: formatDuration(widget.currentPosition),
-      child: SizedBox(
-        width: platterSize + 36,
-        height: platterSize + 18,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            RawGestureDetector(
-              behavior: HitTestBehavior.opaque,
-              gestures: <Type, GestureRecognizerFactory>{
-                TapGestureRecognizer:
-                    GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-                  () => TapGestureRecognizer(debugOwner: this),
-                  (instance) {
-                    instance.onTap = _handleTap;
-                  },
-                ),
-                _VinylPanGestureRecognizer: GestureRecognizerFactoryWithHandlers<
-                    _VinylPanGestureRecognizer>(
-                  () => _VinylPanGestureRecognizer(debugOwner: this),
-                  (instance) {
-                    instance
-                      ..onStart = _handlePanStart
-                      ..onUpdate = _handlePanUpdate
-                      ..onEnd = _handlePanEnd
-                      ..onCancel = _handlePanCancel;
-                  },
-                ),
-              },
-              child: Listener(
-                behavior: HitTestBehavior.opaque,
-                onPointerDown: _handlePointerDown,
-                onPointerMove: _handlePointerMove,
-                onPointerUp: _handlePointerUp,
-                child: SizedBox(
-                  key: _diskKey,
+      child: RawGestureDetector(
+        behavior: HitTestBehavior.opaque,
+        gestures: <Type, GestureRecognizerFactory>{
+          TapGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+            () => TapGestureRecognizer(debugOwner: this),
+            (instance) {
+              instance.onTap = _handleTap;
+            },
+          ),
+          _VinylPanGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<_VinylPanGestureRecognizer>(
+            () => _VinylPanGestureRecognizer(debugOwner: this),
+            (instance) {
+              instance
+                ..onStart = _handlePanStart
+                ..onUpdate = _handlePanUpdate
+                ..onEnd = _handlePanEnd
+                ..onCancel = _handlePanCancel;
+            },
+          ),
+        },
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: _handlePointerDown,
+          onPointerMove: _handlePointerMove,
+          onPointerUp: _handlePointerUp,
+          child: SizedBox(
+            key: _diskKey,
+            width: platterSize,
+            height: platterSize,
+            child: Transform.scale(
+              scale: swapScale,
+              child: Opacity(
+                opacity: swapOpacity.clamp(0.0, 1.0),
+                child: Container(
                   width: platterSize,
                   height: platterSize,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.9),
+                        blurRadius: 26,
+                        spreadRadius: 2,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
                   child: Stack(
                     alignment: Alignment.center,
                     children: [
-                      // Rotating platter: art + groove rings + subtle grain.
+                      // Layer 1 (Rotating): pressed black vinyl micro-grooves + center LP label artwork.
                       Transform.rotate(
                         angle: _currentAngleDegrees * math.pi / 180.0,
-                        child: Transform.scale(
-                          scale: swapScale,
-                          child: Opacity(
-                            opacity: swapOpacity.clamp(0.0, 1.0),
-                            child: SizedBox(
-                              width: platterSize,
-                              height: platterSize,
-                              child: Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  ClipOval(
-                                    child: _displayedArt != null
-                                        ? Image(
-                                            image: _displayedArt!,
-                                            width: platterSize,
-                                            height: platterSize,
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, _, _) =>
-                                                _FallbackVinylArt(
-                                              size: platterSize,
+                        child: SizedBox(
+                          width: platterSize,
+                          height: platterSize,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              CustomPaint(
+                                size: Size(platterSize, platterSize),
+                                painter: _VinylSurfacePainter(),
+                              ),
+                              SizedBox(
+                                width: labelDiameter,
+                                height: labelDiameter,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    ClipOval(
+                                      child: _displayedArt != null
+                                          ? Image(
+                                              image: _displayedArt!,
+                                              width: labelDiameter,
+                                              height: labelDiameter,
+                                              fit: BoxFit.cover,
+                                              errorBuilder: (_, _, _) =>
+                                                  _RealisticCenterLabelFallback(
+                                                diameter: labelDiameter,
+                                              ),
+                                            )
+                                          : _RealisticCenterLabelFallback(
+                                              diameter: labelDiameter,
                                             ),
-                                          )
-                                        : _FallbackVinylArt(size: platterSize),
-                                  ),
-                                  IgnorePointer(
-                                    child: CustomPaint(
-                                      size: Size(platterSize, platterSize),
-                                      painter: _VinylGroovesPainter(),
                                     ),
-                                  ),
-                                  IgnorePointer(
-                                    child: ClipOval(
+                                    IgnorePointer(
                                       child: CustomPaint(
-                                        size: Size(platterSize, platterSize),
-                                        painter: _GrainOverlayPainter(),
+                                        size: Size(labelDiameter, labelDiameter),
+                                        painter: _LabelPressOverlayPainter(),
                                       ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
-                            ),
+                            ],
                           ),
                         ),
                       ),
 
-                      // Stationary turntable spindle & center label (#0D0D0D + #E43415 ring).
+                      // Layer 2 (Stationary): diagonal room-light bow-tie reflection on grooves.
                       IgnorePointer(
-                        child: Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: OxColors.surface,
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: OxColors.accent,
-                              width: 1.6,
-                            ),
-                          ),
-                          child: Center(
-                            child: Container(
-                              width: 7,
-                              height: 7,
-                              decoration: const BoxDecoration(
-                                color: OxColors.textPrimary,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
+                        child: CustomPaint(
+                          size: Size(platterSize, platterSize),
+                          painter: _StationaryLightSheenPainter(),
+                        ),
+                      ),
+
+                      // Layer 3 (Stationary): machined chrome center turntable spindle pin.
+                      IgnorePointer(
+                        child: CustomPaint(
+                          size: const Size(24, 24),
+                          painter: _MachinedSpindlePainter(),
                         ),
                       ),
                     ],
@@ -677,183 +644,385 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
                 ),
               ),
             ),
-
-            // Decorative static tonearm resting at upper-right platter edge.
-            if (widget.showTonearm)
-              Positioned(
-                top: 2,
-                right: 4,
-                child: IgnorePointer(
-                  child: CustomPaint(
-                    size: const Size(74, 152),
-                    painter: _TonearmPainter(),
-                  ),
-                ),
-              ),
-          ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _FallbackVinylArt extends StatelessWidget {
-  const _FallbackVinylArt({required this.size});
-  final double size;
+/// Pressed black 12-inch vinyl LP surface with outer raised lip, multi-band
+/// micro-grooves, glossy divider lands, and smooth dead-wax run-out ring.
+class _VinylSurfacePainter extends CustomPainter {
+  static final List<({double radiusFraction, double angleRad, double alpha})>
+      _microSpecks = _buildSpecks();
+
+  static List<({double radiusFraction, double angleRad, double alpha})>
+      _buildSpecks() {
+    final rng = math.Random(1984);
+    return List.generate(90, (_) {
+      return (
+        radiusFraction: 0.50 + rng.nextDouble() * 0.46,
+        angleRad: rng.nextDouble() * math.pi * 2.0,
+        alpha: 0.03 + rng.nextDouble() * 0.04,
+      );
+    });
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2.0, size.height / 2.0);
+    final radius = size.width / 2.0;
+
+    // Base pressed black vinyl slab.
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: [
+            Color(0xFF0A0A0A),
+            Color(0xFF101010),
+            Color(0xFF090909),
+            Color(0xFF060606),
+          ],
+          stops: [0.42, 0.68, 0.90, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: radius)),
+    );
+
+    // Glossy outer chamfer lip.
+    canvas.drawCircle(
+      center,
+      radius - 1.2,
+      Paint()
+        ..color = const Color(0xFF282828)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+    canvas.drawCircle(
+      center,
+      radius - 2.6,
+      Paint()
+        ..color = const Color(0xFF050505)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+
+    // Concentric pressed micro-grooves separated by smoother track-divider lands.
+    const dividerFractions = [0.855, 0.74, 0.625];
+    const int grooveCount = 46;
+    for (var i = 0; i < grooveCount; i++) {
+      final frac = 0.525 + (i / (grooveCount - 1)) * 0.44;
+      final nearDivider = dividerFractions.any((d) => (frac - d).abs() < 0.011);
+      if (nearDivider) continue;
+
+      final isHighlightWall = i % 3 == 0;
+      canvas.drawCircle(
+        center,
+        radius * frac,
+        Paint()
+          ..color = isHighlightWall
+              ? const Color(0xFF1C1C1C)
+              : const Color(0xFF040404)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = isHighlightWall ? 0.65 : 0.85,
+      );
+    }
+
+    // Smooth glossy track-divider lands & run-out matrix ring near label.
+    for (final d in dividerFractions) {
+      canvas.drawCircle(
+        center,
+        radius * d,
+        Paint()
+          ..color = const Color(0xFF060606)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.4,
+      );
+    }
+
+    // Dead-wax run-out glossy zone + faint run-out groove near label edge.
+    canvas.drawCircle(
+      center,
+      radius * 0.485,
+      Paint()
+        ..color = const Color(0xFF1A1A1A)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.7,
+    );
+
+    // Subtle rotational vinyl grain glints so 12°/s platter rotation stays visible.
+    final glintPaint = Paint()..style = PaintingStyle.fill;
+    for (final speck in _microSpecks) {
+      glintPaint.color = Colors.white.withValues(alpha: speck.alpha);
+      final r = radius * speck.radiusFraction;
+      canvas.drawCircle(
+        Offset(
+          center.dx + r * math.cos(speck.angleRad),
+          center.dy + r * math.sin(speck.angleRad),
+        ),
+        0.65,
+        glintPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Center paper label fallback when a track has no embedded album artwork:
+/// renders a classic Ox 33⅓ RPM center label with subtle asymmetric side marker.
+class _RealisticCenterLabelFallback extends StatelessWidget {
+  const _RealisticCenterLabelFallback({required this.diameter});
+
+  final double diameter;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: const BoxDecoration(
-        gradient: RadialGradient(
-          colors: [
-            Color(0xFF23110D),
-            Color(0xFF110A08),
-            Color(0xFF0A0A0A),
-          ],
-        ),
-      ),
-      child: Center(
-        child: Icon(
-          Icons.album_outlined,
-          size: size * 0.38,
-          color: OxColors.accent.withValues(alpha: 0.72),
-        ),
-      ),
+    return CustomPaint(
+      size: Size(diameter, diameter),
+      painter: _FallbackLabelPainter(),
     );
   }
 }
 
-class _VinylGroovesPainter extends CustomPainter {
+class _FallbackLabelPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final radius = size.width / 2;
+    final center = Offset(size.width / 2.0, size.height / 2.0);
+    final radius = size.width / 2.0;
 
+    // Matte charcoal record label paper.
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: [
+            Color(0xFF1E1E1E),
+            Color(0xFF141414),
+            Color(0xFF0E0E0E),
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: radius)),
+    );
+
+    // Accent crimson upper label header segment.
+    canvas.save();
+    canvas.clipPath(
+      Path()..addOval(Rect.fromCircle(center: center, radius: radius)),
+    );
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, size.width, radius * 0.64),
+      Paint()..color = OxColors.accent.withValues(alpha: 0.9),
+    );
+    canvas.restore();
+
+    // Crisp horizontal dividing rule across the label.
+    canvas.drawLine(
+      Offset(0, radius * 0.64),
+      Offset(size.width, radius * 0.64),
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.55)
+        ..strokeWidth = 1.2,
+    );
+
+    // Printed typography inside the upper & lower label halves.
+    _paintCenteredText(
+      canvas,
+      text: 'OX',
+      center: Offset(center.dx, radius * 0.36),
+      style: TextStyle(
+        color: OxColors.textPrimary,
+        fontSize: (size.width * 0.14).clamp(9.0, 18.0),
+        fontWeight: FontWeight.w800,
+        letterSpacing: 2.0,
+      ),
+    );
+
+    _paintCenteredText(
+      canvas,
+      text: '33⅓ RPM',
+      center: Offset(center.dx, radius * 1.48),
+      style: TextStyle(
+        color: OxColors.textSecondary,
+        fontSize: (size.width * 0.085).clamp(6.5, 11.0),
+        fontWeight: FontWeight.w600,
+        letterSpacing: 1.1,
+      ),
+    );
+
+    // Asymmetric "SIDE A" marker dot to make rotation direction visually clear.
+    canvas.drawCircle(
+      Offset(center.dx + radius * 0.48, center.dy + radius * 0.12),
+      (size.width * 0.032).clamp(2.5, 4.5),
+      Paint()..color = OxColors.accent,
+    );
+  }
+
+  void _paintCenteredText(
+    Canvas canvas, {
+    required String text,
+    required Offset center,
+    required TextStyle style,
+  }) {
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(
+      canvas,
+      Offset(center.dx - tp.width / 2.0, center.dy - tp.height / 2.0),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Pressed concentric stamper indentation + matte paper trim over the center LP label.
+class _LabelPressOverlayPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2.0, size.height / 2.0);
+    final radius = size.width / 2.0;
+
+    // Classic vinyl stamper press ring around center area.
+    canvas.drawCircle(
+      center,
+      radius * 0.64,
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.35)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4,
+    );
+    canvas.drawCircle(
+      center,
+      radius * 0.64 + 1.1,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.08)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.7,
+    );
+
+    // Matte outer paper border around artwork label.
     canvas.drawCircle(
       center,
       radius - 0.8,
       Paint()
-        ..color = Colors.black.withValues(alpha: 0.55)
+        ..color = const Color(0xFF1F1F1F)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.6,
     );
-
-    const fractions = [0.88, 0.72, 0.56, 0.40];
-    for (final f in fractions) {
-      canvas.drawCircle(
-        center,
-        radius * f,
-        Paint()
-          ..color = Colors.black.withValues(alpha: 0.34)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.1,
-      );
-      canvas.drawCircle(
-        center,
-        (radius * f) - 1.2,
-        Paint()
-          ..color = Colors.white.withValues(alpha: 0.06)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.6,
-      );
-    }
   }
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-class _GrainOverlayPainter extends CustomPainter {
-  static final List<Offset> _specks = _generateSpecks();
-
-  static List<Offset> _generateSpecks() {
-    final rng = math.Random(42);
-    return List<Offset>.generate(
-      280,
-      (_) => Offset(rng.nextDouble(), rng.nextDouble()),
-    );
-  }
-
+/// Stationary overhead studio lamp specular "bow-tie" sheen clipped cleanly to the
+/// vinyl groove annulus so the center album-art label stays sharp and unwashed.
+class _StationaryLightSheenPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
-    final lightPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.06)
-      ..strokeWidth = 1.0;
-    final darkPaint = Paint()
-      ..color = Colors.black.withValues(alpha: 0.065)
-      ..strokeWidth = 1.0;
+    final center = Offset(size.width / 2.0, size.height / 2.0);
+    final radius = size.width / 2.0;
+    final outerRect = Rect.fromCircle(center: center, radius: radius * 0.985);
+    final innerRect = Rect.fromCircle(center: center, radius: radius * 0.455);
 
-    for (var i = 0; i < _specks.length; i++) {
-      final pt = Offset(
-        _specks[i].dx * size.width,
-        _specks[i].dy * size.height,
-      );
-      canvas.drawCircle(pt, 0.7, i.isEven ? lightPaint : darkPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
-class _TonearmPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final pivot = Offset(size.width - 18, 18);
-    final elbow = Offset(size.width - 28, size.height * 0.68);
-    final headEnd = Offset(18, size.height - 16);
-
-    canvas.drawCircle(
-      pivot,
-      12,
-      Paint()..color = const Color(0xFF1A1A1A),
-    );
-    canvas.drawCircle(
-      pivot,
-      12,
-      Paint()
-        ..color = const Color(0xFF333333)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
-    );
-    canvas.drawCircle(
-      pivot,
-      4.5,
-      Paint()..color = const Color(0xFF6B6B6B),
-    );
-
-    final armPath = Path()
-      ..moveTo(pivot.dx, pivot.dy)
-      ..lineTo(elbow.dx, elbow.dy)
-      ..lineTo(headEnd.dx, headEnd.dy);
-
-    canvas.drawPath(
-      armPath,
-      Paint()
-        ..color = const Color(0xFF7D7D7D)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 3.2
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
+    final annulus = Path()
+      ..addOval(outerRect)
+      ..addOval(innerRect)
+      ..fillType = PathFillType.evenOdd;
 
     canvas.save();
-    canvas.translate(headEnd.dx, headEnd.dy);
-    canvas.rotate(-0.48);
-    final cartRect = RRect.fromRectAndRadius(
-      const Rect.fromLTWH(-6, -4, 14, 9),
-      const Radius.circular(2.5),
-    );
-    canvas.drawRRect(cartRect, Paint()..color = const Color(0xFF242424));
+    canvas.clipPath(annulus);
+
+    // Iconic diagonal opposing anisotropic specular light fans across LP grooves.
     canvas.drawCircle(
-      const Offset(-3, 2),
-      1.6,
-      Paint()..color = OxColors.accent,
+      center,
+      radius,
+      Paint()
+        ..shader = SweepGradient(
+          transform: const GradientRotation(-0.62),
+          colors: [
+            Colors.white.withValues(alpha: 0.0),
+            Colors.white.withValues(alpha: 0.14),
+            Colors.white.withValues(alpha: 0.03),
+            Colors.white.withValues(alpha: 0.0),
+            Colors.white.withValues(alpha: 0.0),
+            Colors.white.withValues(alpha: 0.12),
+            Colors.white.withValues(alpha: 0.03),
+            Colors.white.withValues(alpha: 0.0),
+          ],
+          stops: const [0.0, 0.08, 0.16, 0.25, 0.50, 0.58, 0.66, 0.78],
+        ).createShader(outerRect),
     );
+
     canvas.restore();
+
+    // Subtle top-left rim bevel highlight on vinyl LP edge.
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius - 1.0),
+      -math.pi * 0.88,
+      math.pi * 0.62,
+      false,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.14)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.1,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Brushed steel turntable center spindle pin + recessed hole shadow.
+class _MachinedSpindlePainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2.0, size.height / 2.0);
+
+    // Dark recessed center hole rim.
+    canvas.drawCircle(
+      center,
+      8.2,
+      Paint()..color = Colors.black.withValues(alpha: 0.82),
+    );
+
+    // Subtle spindle drop shadow onto label.
+    canvas.drawCircle(
+      center + const Offset(1.0, 1.3),
+      5.6,
+      Paint()..color = Colors.black.withValues(alpha: 0.6),
+    );
+
+    // Machined metallic aluminum/chrome spindle pin.
+    final pinRect = Rect.fromCircle(center: center, radius: 5.4);
+    canvas.drawCircle(
+      center,
+      5.4,
+      Paint()
+        ..shader = const RadialGradient(
+          center: Alignment(-0.35, -0.35),
+          colors: [
+            Color(0xFFF0F0F0),
+            Color(0xFFA0A0A0),
+            Color(0xFF424242),
+          ],
+          stops: [0.0, 0.55, 1.0],
+        ).createShader(pinRect),
+    );
+
+    canvas.drawCircle(
+      center,
+      5.4,
+      Paint()
+        ..color = const Color(0xFF1A1A1A)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.8,
+    );
   }
 
   @override

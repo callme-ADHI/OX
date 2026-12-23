@@ -135,21 +135,24 @@ class _OxRootShellState extends ConsumerState<OxRootShell>
           ),
           if (!_playRouteOpen) MiniPlayer(onOpenPlay: _openPlayPage),
           const RadialNavOverlay(),
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 420),
-            switchOutCurve: Curves.easeOutCubic,
-            child: _splashVisible
-                ? Positioned.fill(
-                    key: const ValueKey('ox_cold_splash'),
-                    child: OxSplash(
-                      onCompleted: () {
-                        if (mounted) {
-                          setState(() => _splashVisible = false);
-                        }
-                      },
-                    ),
-                  )
-                : const SizedBox.shrink(key: ValueKey('ox_splash_done')),
+          Positioned.fill(
+            child: IgnorePointer(
+              ignoring: !_splashVisible,
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 420),
+                switchOutCurve: Curves.easeOutCubic,
+                child: _splashVisible
+                    ? OxSplash(
+                        key: const ValueKey('ox_cold_splash'),
+                        onCompleted: () {
+                          if (mounted) {
+                            setState(() => _splashVisible = false);
+                          }
+                        },
+                      )
+                    : const SizedBox.shrink(key: ValueKey('ox_splash_done')),
+              ),
+            ),
           ),
         ],
       ),
