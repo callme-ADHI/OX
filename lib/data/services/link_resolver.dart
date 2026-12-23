@@ -1,0 +1,1298 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+import 'package:html/parser.dart' as html_parser;
+import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+
+import '../models/resolved_link.dart';
+import 'audio_query_service.dart';
+
+const _uuid = Uuid();
+
+/// Classifies any pasted URL and resolves track or playlist metadata on-device.
+class LinkResolver {
+  LinkResolver({
+    Dio? dio,
+    YoutubeExplode Function()? youtubeFactory,
+  })  : _dio = dio ??
+            Dio(
+              BaseOptions(
+                connectTimeout: const Duration(seconds: 15),
+                receiveTimeout: const Duration(seconds: 25),
+                followRedirects: true,
+                maxRedirects: 5,
+                headers: const {
+                  'User-Agent':
+                      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36',
+                  'Accept': '*/*',
+                },
+              ),
+            ),
+        _youtubeFactory = youtubeFactory ?? YoutubeExplode.new;
+
+  final Dio _dio;
+  final YoutubeExplode Function() _youtubeFactory;
+
+  static const Set<String> _directAudioExtensions = {
+    '.mp3',
+    '.m4a',
+    '.wav',
+    '.flac',
+    '.aac',
+    '.ogg',
+    '.opus',
+  };
+
+  static const Set<String> _directVideoExtensions = {
+    '.mp4',
+    '.m4v',
+    '.mov',
+    '.webm',
+    '.mkv',
+    '.m3u8',
+  };
+
+  static const Set<String> _directMediaExtensions = {
+    ..._directAudioExtensions,
+    ..._directVideoExtensions,
+  };
+
+  static const Set<String> _youtubeHosts = {
+    'youtube.com',
+    'www.youtube.com',
+    'm.youtube.com',
+    'music.youtube.com',
+    'youtu.be',
+    'youtube-nocookie.com',
+    'www.youtube-nocookie.com',
+  };
+
+  /// Normalizes pasted text or share-sheet snippets into a clean http/https URI.
+  static Uri? normalizeUri(String rawInput) {
+    final trimmed = rawInput.trim();
+    if (trimmed.isEmpty) return null;
+
+    String? candidate;
+    final urlMatch = RegExp(
+      r'''https?://[^\s<>"{}|\\^\[\]`]+''',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+
+    if (urlMatch != null) {
+      candidate = urlMatch.group(0);
+    } else if (!trimmed.contains(RegExp(r'\s'))) {
+      candidate = 'https://$trimmed';
+    } else {
+      final hostMatch = RegExp(
+        r'''(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s<>"{}|\\^\[\]`]*)?''',
+      ).firstMatch(trimmed);
+      if (hostMatch != null) {
+        candidate = 'https://${hostMatch.group(0)}';
+      }
+    }
+
+    if (candidate == null) return null;
+    candidate = candidate.replaceFirst(RegExp(r'''[.,;:!?)\]}>"']+$'''), '');
+
+    final uri = Uri.tryParse(candidate);
+    if (uri == null || !uri.hasAuthority || uri.host.isEmpty) {
+      return null;
+    }
+    if (uri.scheme != 'http' && uri.scheme != 'https') {
+      return null;
+    }
+    final host = uri.host.toLowerCase();
+    final isHostValid = host == 'localhost' ||
+        host.contains('.') ||
+        RegExp(r'^\d+\.\d+\.\d+\.\d+$').hasMatch(host);
+    if (!isHostValid) return null;
+
+    return _rewriteCloudShareUri(uri);
+  }
+
+  static Uri _rewriteCloudShareUri(Uri uri) {
+    final host = uri.host.toLowerCase();
+    // Convert Dropbox share preview links (`?dl=0`) into direct file downloads.
+    if (host == 'dropbox.com' || host.endsWith('.dropbox.com')) {
+      final params = Map<String, String>.from(uri.queryParameters);
+      if (params['dl'] != '1' && !params.containsKey('raw')) {
+        params['dl'] = '1';
+        return uri.replace(queryParameters: params);
+      }
+      return uri;
+    }
+
+    // Convert Google Drive `/file/d/<id>/view` into `/uc?export=download&id=<id>`.
+    if (host == 'drive.google.com') {
+      final match =
+          RegExp(r'^/file/d/([a-zA-Z0-9_-]{10,})(?:/.*)?$').firstMatch(uri.path);
+      if (match != null) {
+        return Uri.https('drive.google.com', '/uc', {
+          'export': 'download',
+          'id': match.group(1)!,
+        });
+      }
+    }
+
+    return uri;
+  }
+
+  /// Extracts a 11-character YouTube video ID from standard watch, youtu.be,
+  /// shorts (even with `?si=` tracking query), live, and embed URLs.
+  static String? extractYouTubeVideoId(Uri uri) {
+    final vParam = uri.queryParameters['v'];
+    if (vParam != null && VideoId.validateVideoId(vParam)) {
+      return vParam;
+    }
+
+    final host = uri.host.toLowerCase();
+    final segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (host == 'youtu.be' && segs.isNotEmpty) {
+      final candidate = segs.first;
+      if (VideoId.validateVideoId(candidate)) return candidate;
+    }
+
+    for (var i = 0; i < segs.length - 1; i++) {
+      if (segs[i] == 'shorts' || segs[i] == 'live' || segs[i] == 'embed') {
+        final candidate = segs[i + 1];
+        if (VideoId.validateVideoId(candidate)) return candidate;
+      }
+    }
+
+    return VideoId.parseVideoId(uri.toString());
+  }
+
+  /// Synchronous classification used for pattern-matching routing & unit tests.
+  static ({LinkSource source, bool isPlaylist}) classifyUri(Uri uri) {
+    final host = uri.host.toLowerCase();
+    if (_youtubeHosts.contains(host) || host.endsWith('.youtube.com')) {
+      final listId = uri.queryParameters['list']?.trim();
+      final isPlaylistPath = uri.pathSegments.contains('playlist');
+      final hasVideoId = extractYouTubeVideoId(uri) != null;
+      // Treat `list=RD...` algorithmic radio mixes paired with `v=` as single video.
+      final isRadioMix =
+          listId != null && listId.startsWith('RD') && hasVideoId;
+      final isPlaylist =
+          !isRadioMix && ((listId != null && listId.isNotEmpty) || isPlaylistPath);
+      return (source: LinkSource.youtube, isPlaylist: isPlaylist);
+    }
+
+    final ext = p.extension(uri.path).toLowerCase();
+    if (_directMediaExtensions.contains(ext)) {
+      return (source: LinkSource.direct, isPlaylist: false);
+    }
+
+    return (source: LinkSource.generic, isPlaylist: false);
+  }
+
+  Future<ResolvedLink> resolve(String rawInput) async {
+    final uri = normalizeUri(rawInput);
+    if (uri == null) {
+      return ResolvedLink.unsupported(
+        originalUrl: rawInput,
+        message: 'Please enter a valid http/https URL.',
+      );
+    }
+
+    final classification = classifyUri(uri);
+    switch (classification.source) {
+      case LinkSource.youtube:
+        return _resolveYouTube(uri, isPlaylist: classification.isPlaylist);
+      case LinkSource.direct:
+        return _resolveDirect(uri);
+      case LinkSource.generic:
+        return _resolveGeneric(uri);
+    }
+  }
+
+  Future<ResolvedLink> _resolveYouTube(
+    Uri uri, {
+    required bool isPlaylist,
+  }) async {
+    final yt = _youtubeFactory();
+    try {
+      final fallbackVideoId = extractYouTubeVideoId(uri);
+
+      if (isPlaylist) {
+        final listParam = uri.queryParameters['list'];
+        if (listParam != null && listParam.isNotEmpty) {
+          String playlistTitle = 'YouTube Playlist';
+          try {
+            final playlist = await yt.playlists
+                .get(listParam)
+                .timeout(const Duration(seconds: 12));
+            if (playlist.title.trim().isNotEmpty) {
+              playlistTitle = playlist.title.trim();
+            }
+          } catch (_) {
+            // Keep default title; playlist items may still load below.
+          }
+
+          try {
+            final videos = await yt.playlists
+                .getVideos(listParam)
+                .take(100)
+                .toList()
+                .timeout(const Duration(seconds: 20));
+            if (videos.isNotEmpty) {
+              final items = videos
+                  .map(
+                    (v) => _videoToMeta(
+                      videoId: v.id.value,
+                      sourceUrl: v.url,
+                      rawTitle: v.title,
+                      author: v.author,
+                      duration: v.duration,
+                      thumbnailUrl: v.thumbnails.highResUrl,
+                    ),
+                  )
+                  .toList();
+              return ResolvedLink(
+                type: ResolvedLinkType.playlist,
+                source: LinkSource.youtube,
+                originalUrl: uri.toString(),
+                playlistTitle: playlistTitle,
+                items: items,
+              );
+            }
+          } catch (_) {
+            // Fall through to Innertube JSON playlist lookup below.
+          }
+
+          final innertubePlaylist = await _resolveYouTubePlaylistInnertube(
+            listParam,
+            originalUrl: uri.toString(),
+            fallbackTitle: playlistTitle,
+          );
+          if (innertubePlaylist != null) return innertubePlaylist;
+        }
+      }
+
+      if (fallbackVideoId == null) {
+        return ResolvedLink.unsupported(
+          originalUrl: uri.toString(),
+          source: LinkSource.youtube,
+          message: 'Could not extract a YouTube video or playlist ID from URL.',
+        );
+      }
+
+      try {
+        final video = await yt.videos
+            .get(fallbackVideoId)
+            .timeout(const Duration(seconds: 15));
+        return ResolvedLink(
+          type: ResolvedLinkType.single,
+          source: LinkSource.youtube,
+          originalUrl: uri.toString(),
+          items: [
+            _videoToMeta(
+              videoId: video.id.value,
+              sourceUrl: video.url,
+              rawTitle: video.title,
+              author: video.author,
+              duration: video.duration,
+              thumbnailUrl: video.thumbnails.highResUrl,
+            ),
+          ],
+        );
+      } catch (watchErr) {
+        final playerResolved = await _resolveYouTubePlayerInnertube(
+          fallbackVideoId,
+          originalUrl: uri.toString(),
+        );
+        if (playerResolved != null) return playerResolved;
+
+        // Fallback to YouTube's lightweight oEmbed endpoint if WatchPage & player fail.
+        final oembed = await _resolveYouTubeOembed(
+          fallbackVideoId,
+          originalUrl: uri.toString(),
+        );
+        if (oembed != null) return oembed;
+
+        return ResolvedLink.unsupported(
+          originalUrl: uri.toString(),
+          source: LinkSource.youtube,
+          message: 'YouTube lookup failed: $watchErr',
+        );
+      }
+    } catch (e) {
+      return ResolvedLink.unsupported(
+        originalUrl: uri.toString(),
+        source: LinkSource.youtube,
+        message: 'YouTube lookup failed: $e',
+      );
+    } finally {
+      yt.close();
+    }
+  }
+
+  Future<ResolvedLink?> _resolveYouTubePlayerInnertube(
+    String videoId, {
+    required String originalUrl,
+  }) async {
+    try {
+      final payload = Map<String, dynamic>.from(
+        YoutubeApiClient.androidVr.payload,
+      )..['videoId'] = videoId;
+      final res = await _dio.post<dynamic>(
+        YoutubeApiClient.androidVr.apiUrl,
+        data: payload,
+        options: Options(
+          headers: {
+            'Content-Type': 'application/json',
+            ...YoutubeApiClient.androidVr.headers,
+          },
+          validateStatus: (s) => s != null && s < 400,
+        ),
+      );
+      final Map<String, dynamic> map = res.data is Map<String, dynamic>
+          ? res.data as Map<String, dynamic>
+          : json.decode(res.data.toString()) as Map<String, dynamic>;
+      final details = map['videoDetails'];
+      if (details is! Map<String, dynamic>) return null;
+      final rawTitle = details['title']?.toString().trim();
+      if (rawTitle == null || rawTitle.isEmpty) return null;
+
+      final author = details['author']?.toString() ?? 'YouTube';
+      final secs = int.tryParse(details['lengthSeconds']?.toString() ?? '');
+      final thumbs = (details['thumbnail'] as Map<String, dynamic>?)?['thumbnails'];
+      String thumb = 'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
+      if (thumbs is List && thumbs.isNotEmpty) {
+        final lastThumb = thumbs.last;
+        if (lastThumb is Map && lastThumb['url'] != null) {
+          thumb = lastThumb['url'].toString();
+        }
+      }
+
+      final watchUrl = 'https://www.youtube.com/watch?v=$videoId';
+      return ResolvedLink(
+        type: ResolvedLinkType.single,
+        source: LinkSource.youtube,
+        originalUrl: originalUrl,
+        items: [
+          _videoToMeta(
+            videoId: videoId,
+            sourceUrl: watchUrl,
+            rawTitle: rawTitle,
+            author: author,
+            duration: (secs != null && secs > 0) ? Duration(seconds: secs) : null,
+            thumbnailUrl: thumb,
+          ),
+        ],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<ResolvedLink?> _resolveYouTubePlaylistInnertube(
+    String listId, {
+    required String originalUrl,
+    required String fallbackTitle,
+  }) async {
+    try {
+      final browseId = listId.startsWith('VL') ? listId : 'VL$listId';
+      final res = await _dio.post<dynamic>(
+        'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
+        data: {
+          'context': {
+            'client': {
+              'clientName': 'WEB',
+              'clientVersion': '2.20250312.04.00',
+              'hl': 'en',
+              'gl': 'US',
+            },
+          },
+          'browseId': browseId,
+        },
+        options: Options(
+          headers: const {
+            'Content-Type': 'application/json',
+            'Origin': 'https://www.youtube.com',
+            'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+          },
+          validateStatus: (s) => s != null && s < 400,
+        ),
+      );
+      final dynamic data =
+          res.data is Map || res.data is List ? res.data : json.decode(res.data.toString());
+
+      String playlistTitle = fallbackTitle;
+      final headerTitles = <String>[];
+      final renderers = <Map<String, dynamic>>[];
+      _collectPlaylistNodes(data, renderers, headerTitles);
+      if (headerTitles.isNotEmpty) {
+        playlistTitle = headerTitles.first;
+      }
+
+      final seenIds = <String>{};
+      final items = <ResolvedTrackMeta>[];
+      for (final r in renderers) {
+        final vid = r['videoId']?.toString();
+        if (vid == null || vid.isEmpty || !seenIds.add(vid)) continue;
+        final rawTitle = _extractInnertubeText(r['title']) ?? 'YouTube Audio';
+        final author = _extractInnertubeText(r['shortBylineText']) ??
+            _extractInnertubeText(r['longBylineText']) ??
+            'YouTube';
+        final secs = int.tryParse(r['lengthSeconds']?.toString() ?? '');
+        String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
+        final thumbList = (r['thumbnail'] as Map?)?['thumbnails'];
+        if (thumbList is List && thumbList.isNotEmpty && thumbList.last is Map) {
+          thumb = (thumbList.last as Map)['url']?.toString() ?? thumb;
+        }
+        items.add(
+          _videoToMeta(
+            videoId: vid,
+            sourceUrl: 'https://www.youtube.com/watch?v=$vid',
+            rawTitle: rawTitle,
+            author: author,
+            duration: (secs != null && secs > 0) ? Duration(seconds: secs) : null,
+            thumbnailUrl: thumb,
+          ),
+        );
+        if (items.length >= 100) break;
+      }
+
+      if (items.isEmpty) return null;
+      return ResolvedLink(
+        type: ResolvedLinkType.playlist,
+        source: LinkSource.youtube,
+        originalUrl: originalUrl,
+        playlistTitle: playlistTitle,
+        items: items,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static void _collectPlaylistNodes(
+    dynamic node,
+    List<Map<String, dynamic>> renderers,
+    List<String> titles,
+  ) {
+    if (node is Map) {
+      final header = node['playlistHeaderRenderer'];
+      if (header is Map) {
+        final title = _extractInnertubeText(header['title']);
+        if (title != null && title.isNotEmpty) titles.add(title);
+      }
+      final vr = node['playlistVideoRenderer'] ?? node['playlistPanelVideoRenderer'];
+      if (vr is Map) {
+        renderers.add(Map<String, dynamic>.from(vr));
+      }
+      for (final value in node.values) {
+        _collectPlaylistNodes(value, renderers, titles);
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        _collectPlaylistNodes(item, renderers, titles);
+      }
+    }
+  }
+
+  static String? _extractInnertubeText(dynamic node) {
+    if (node is String) return node.trim().isEmpty ? null : node.trim();
+    if (node is Map) {
+      final simple = node['simpleText']?.toString();
+      if (simple != null && simple.trim().isNotEmpty) return simple.trim();
+      final runs = node['runs'];
+      if (runs is List && runs.isNotEmpty) {
+        final buf = StringBuffer();
+        for (final r in runs) {
+          if (r is Map && r['text'] != null) buf.write(r['text']);
+        }
+        final joined = buf.toString().trim();
+        if (joined.isNotEmpty) return joined;
+      }
+    }
+    return null;
+  }
+
+  Future<ResolvedLink?> _resolveYouTubeOembed(
+    String videoId, {
+    required String originalUrl,
+  }) async {
+    try {
+      final watchUrl = 'https://www.youtube.com/watch?v=$videoId';
+      final res = await _dio.get<dynamic>(
+        'https://www.youtube.com/oembed',
+        queryParameters: {'url': watchUrl, 'format': 'json'},
+      );
+      final Map<String, dynamic> map = res.data is Map<String, dynamic>
+          ? res.data as Map<String, dynamic>
+          : json.decode(res.data.toString()) as Map<String, dynamic>;
+      final rawTitle = map['title']?.toString() ?? 'YouTube Audio';
+      final author = map['author_name']?.toString() ?? 'YouTube';
+      final thumb = map['thumbnail_url']?.toString() ??
+          'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
+      return ResolvedLink(
+        type: ResolvedLinkType.single,
+        source: LinkSource.youtube,
+        originalUrl: originalUrl,
+        items: [
+          _videoToMeta(
+            videoId: videoId,
+            sourceUrl: watchUrl,
+            rawTitle: rawTitle,
+            author: author,
+            duration: null,
+            thumbnailUrl: thumb,
+          ),
+        ],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  ResolvedTrackMeta _videoToMeta({
+    required String videoId,
+    required String sourceUrl,
+    required String rawTitle,
+    required String author,
+    required Duration? duration,
+    required String thumbnailUrl,
+  }) {
+    final parsed = parseArtistAndTitle(rawTitle, author);
+    return ResolvedTrackMeta(
+      id: _uuid.v4(),
+      sourceUrl: sourceUrl,
+      title: parsed.title,
+      artist: parsed.artist,
+      source: LinkSource.youtube,
+      duration: duration,
+      thumbnailUrl: thumbnailUrl,
+      videoId: videoId,
+    );
+  }
+
+  Future<ResolvedLink> _resolveDirect(Uri uri) async {
+    try {
+      final headResponse = await _dio.headUri(
+        uri,
+        options: Options(validateStatus: (s) => s != null && s < 400),
+      );
+      final contentType =
+          headResponse.headers.value(Headers.contentTypeHeader)?.toLowerCase() ??
+              '';
+      if (contentType.contains('text/html')) {
+        return await _resolveGeneric(uri);
+      }
+
+      final contentLengthStr =
+          headResponse.headers.value(Headers.contentLengthHeader);
+      final contentLength =
+          contentLengthStr == null ? null : int.tryParse(contentLengthStr);
+      final title = _extractFilenameTitle(
+        uri,
+        headResponse.headers.value('content-disposition'),
+      );
+      final parsed = parseArtistAndTitle(title, uri.host);
+
+      return ResolvedLink(
+        type: ResolvedLinkType.single,
+        source: LinkSource.direct,
+        originalUrl: uri.toString(),
+        items: [
+          ResolvedTrackMeta(
+            id: _uuid.v4(),
+            sourceUrl: uri.toString(),
+            streamUrl: uri.toString(),
+            title: parsed.title,
+            artist: parsed.artist,
+            source: LinkSource.direct,
+            contentLength: contentLength,
+          ),
+        ],
+      );
+    } on DioException catch (e) {
+      // Many audio CDNs disallow HEAD (400/403/405/501) or drop HEAD sockets.
+      // Probe safely via Range GET 0-0 stream before rejecting.
+      if (e.response?.statusCode != 404) {
+        final rangeResolved = await _probeDirectRangeGet(uri);
+        if (rangeResolved != null) return rangeResolved;
+      }
+      return ResolvedLink.unsupported(
+        originalUrl: uri.toString(),
+        source: LinkSource.direct,
+        message: 'Could not inspect audio URL: ${e.message ?? e.type.name}',
+      );
+    } catch (e) {
+      return ResolvedLink.unsupported(
+        originalUrl: uri.toString(),
+        source: LinkSource.direct,
+        message: 'Failed to check audio URL: $e',
+      );
+    }
+  }
+
+  Future<ResolvedLink?> _probeDirectRangeGet(Uri uri) async {
+    try {
+      final response = await _dio.getUri<ResponseBody>(
+        uri,
+        options: Options(
+          responseType: ResponseType.stream,
+          headers: const {'Range': 'bytes=0-0'},
+          validateStatus: (s) => s != null && s < 400,
+        ),
+      );
+      final contentType =
+          response.headers.value(Headers.contentTypeHeader)?.toLowerCase() ?? '';
+      // Close body stream immediately without buffering audio data.
+      _discardStream(response);
+
+      if (contentType.contains('text/html')) {
+        return await _resolveGeneric(uri);
+      }
+
+      final title = _extractFilenameTitle(
+        response.realUri,
+        response.headers.value('content-disposition'),
+      );
+      final parsed = parseArtistAndTitle(title, uri.host);
+      return ResolvedLink(
+        type: ResolvedLinkType.single,
+        source: LinkSource.direct,
+        originalUrl: uri.toString(),
+        items: [
+          ResolvedTrackMeta(
+            id: _uuid.v4(),
+            sourceUrl: uri.toString(),
+            streamUrl: response.realUri.toString(),
+            title: parsed.title,
+            artist: parsed.artist,
+            source: LinkSource.direct,
+          ),
+        ],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _discardStream(Response<ResponseBody> response) {
+    final stream = response.data?.stream;
+    if (stream == null) return;
+    unawaited(stream.listen((_) {}).cancel().catchError((_) {}));
+  }
+
+  bool _isDirectMediaResponse(
+    String contentType,
+    Uri finalUri,
+    String? disposition,
+  ) {
+    if (contentType.startsWith('audio/') ||
+        contentType.startsWith('video/') ||
+        contentType.contains('mpegurl')) {
+      return true;
+    }
+    if (contentType.contains('octet-stream')) {
+      final ext = p.extension(finalUri.path).toLowerCase();
+      if (_directMediaExtensions.contains(ext)) return true;
+      final lowerDisp = disposition?.toLowerCase() ?? '';
+      return _directMediaExtensions.any((e) => lowerDisp.contains(e)) ||
+          lowerDisp.contains('audio') ||
+          lowerDisp.contains('video');
+    }
+    return false;
+  }
+
+  Future<ResolvedLink> _resolveGeneric(Uri uri) async {
+    try {
+      // Stream headers first so binary media redirects aren't buffered as UTF-8 HTML.
+      final response = await _dio.getUri<ResponseBody>(
+        uri,
+        options: Options(
+          responseType: ResponseType.stream,
+          validateStatus: (s) => s != null && s < 400,
+        ),
+      );
+
+      final finalUri = response.realUri;
+      final finalClass = classifyUri(finalUri);
+      if (finalClass.source == LinkSource.youtube) {
+        _discardStream(response);
+        return await _resolveYouTube(finalUri, isPlaylist: finalClass.isPlaylist);
+      }
+
+      final contentType =
+          response.headers.value(Headers.contentTypeHeader)?.toLowerCase() ?? '';
+      final contentLengthStr =
+          response.headers.value(Headers.contentLengthHeader);
+      final contentLength =
+          contentLengthStr == null ? null : int.tryParse(contentLengthStr);
+      final disposition = response.headers.value('content-disposition');
+
+      if (_isDirectMediaResponse(contentType, finalUri, disposition)) {
+        _discardStream(response);
+        final title = _extractFilenameTitle(finalUri, disposition);
+        final parsed = parseArtistAndTitle(title, finalUri.host);
+        return ResolvedLink(
+          type: ResolvedLinkType.single,
+          source: LinkSource.direct,
+          originalUrl: uri.toString(),
+          items: [
+            ResolvedTrackMeta(
+              id: _uuid.v4(),
+              sourceUrl: uri.toString(),
+              streamUrl: finalUri.toString(),
+              title: parsed.title,
+              artist: parsed.artist,
+              source: LinkSource.direct,
+              contentLength: contentLength,
+            ),
+          ],
+        );
+      }
+
+      final body = await _readCappedText(response.data?.stream, maxBytes: 512 * 1024);
+      if (body.trim().isEmpty) {
+        return ResolvedLink.unsupported(
+          originalUrl: uri.toString(),
+          message: 'Source not supported — empty response from host.',
+        );
+      }
+
+      final doc = html_parser.parse(body);
+
+      final pageTitle = doc
+              .querySelector('meta[property="og:title"]')
+              ?.attributes['content'] ??
+          doc.querySelector('title')?.text;
+      final artist = doc
+          .querySelector('meta[name="author"]')
+          ?.attributes['content'];
+      final rawThumb = doc
+          .querySelector('meta[property="og:image"]')
+          ?.attributes['content'];
+      final thumbUrl =
+          rawThumb == null || rawThumb.trim().isEmpty
+              ? null
+              : finalUri.resolve(rawThumb.trim()).toString();
+
+      // 0. Google Drive large-file virus-scan confirmation HTML form.
+      if (finalUri.host.contains('drive.google') ||
+          finalUri.host.contains('drive.usercontent.google')) {
+        final form = doc.querySelector('form#download-form');
+        final action = form?.attributes['action'];
+        if (form != null && action != null && action.isNotEmpty) {
+          final params = <String, String>{};
+          for (final input in form.querySelectorAll('input[name]')) {
+            final name = input.attributes['name'];
+            final val = input.attributes['value'] ?? '';
+            if (name != null && name.isNotEmpty) params[name] = val;
+          }
+          final confirmUri =
+              finalUri.resolve(action).replace(queryParameters: params);
+          return _buildSingleGeneric(
+            originalUrl: uri.toString(),
+            streamUrl: confirmUri.toString(),
+            rawTitle: pageTitle ?? 'Google Drive Audio',
+            rawArtist: artist ?? finalUri.host,
+            thumbnailUrl: thumbUrl,
+            source: LinkSource.direct,
+          );
+        }
+      }
+
+      // 1. Multi-item RSS/podcast feed enclosures.
+      final audioEnclosures = doc.querySelectorAll('enclosure').where((e) {
+        final encUrl = e.attributes['url']?.trim() ?? '';
+        final type = e.attributes['type']?.toLowerCase() ?? '';
+        final ext = p.extension(Uri.tryParse(encUrl)?.path ?? '').toLowerCase();
+        return encUrl.isNotEmpty &&
+            (type.startsWith('audio/') || _directAudioExtensions.contains(ext));
+      }).toList();
+      if (audioEnclosures.length > 1) {
+        final rssItems = <ResolvedTrackMeta>[];
+        for (final enc in audioEnclosures.take(100)) {
+          final streamUrl = finalUri.resolve(enc.attributes['url']!.trim()).toString();
+          final itemTitle = enc.parent?.querySelector('title')?.text.trim();
+          final parsed = parseArtistAndTitle(
+            (itemTitle != null && itemTitle.isNotEmpty)
+                ? itemTitle
+                : _extractFilenameTitle(Uri.parse(streamUrl), null),
+            pageTitle ?? artist ?? finalUri.host,
+          );
+          rssItems.add(
+            ResolvedTrackMeta(
+              id: _uuid.v4(),
+              sourceUrl: uri.toString(),
+              streamUrl: streamUrl,
+              title: parsed.title,
+              artist: parsed.artist,
+              source: LinkSource.generic,
+              thumbnailUrl: thumbUrl,
+            ),
+          );
+        }
+        if (rssItems.isNotEmpty) {
+          return ResolvedLink(
+            type: ResolvedLinkType.playlist,
+            source: LinkSource.generic,
+            originalUrl: uri.toString(),
+            playlistTitle:
+                (pageTitle != null && pageTitle.trim().isNotEmpty)
+                    ? pageTitle.trim()
+                    : finalUri.host,
+            items: rssItems,
+          );
+        }
+      }
+
+      // 2. Direct OpenGraph / Twitter / HTML5 / single RSS enclosure audio tags.
+      final audioCandidates = <String?>[
+        doc
+            .querySelector('meta[property="og:audio:secure_url"]')
+            ?.attributes['content'],
+        doc.querySelector('meta[property="og:audio"]')?.attributes['content'],
+        doc
+            .querySelector('meta[name="twitter:player:stream"]')
+            ?.attributes['content'],
+        doc.querySelector('audio')?.attributes['src'],
+        doc.querySelector('audio source')?.attributes['src'],
+        doc.querySelector('source[type^="audio/"]')?.attributes['src'],
+        audioEnclosures.isNotEmpty ? audioEnclosures.first.attributes['url'] : null,
+      ];
+
+      for (final candidate in audioCandidates) {
+        if (candidate != null && candidate.trim().isNotEmpty) {
+          final resolvedStream = finalUri.resolve(candidate.trim());
+          return _buildSingleGeneric(
+            originalUrl: uri.toString(),
+            streamUrl: resolvedStream.toString(),
+            rawTitle:
+                pageTitle ?? _extractFilenameTitle(resolvedStream, null),
+            rawArtist: artist ?? finalUri.host,
+            thumbnailUrl: thumbUrl,
+          );
+        }
+      }
+
+      // 3. Bandcamp `data-tralbum` track / album metadata.
+      final bandcampResult = _tryResolveBandcamp(
+        doc,
+        finalUri: finalUri,
+        originalUrl: uri.toString(),
+        fallbackThumb: thumbUrl,
+        fallbackArtist: artist,
+      );
+      if (bandcampResult != null) return bandcampResult;
+
+      // 4. JSON-LD structured media (`AudioObject`, `MusicRecording`, `VideoObject`).
+      final jsonLdResult = _tryResolveJsonLd(
+        doc,
+        finalUri: finalUri,
+        originalUrl: uri.toString(),
+        fallbackTitle: pageTitle,
+        fallbackArtist: artist,
+        fallbackThumb: thumbUrl,
+      );
+      if (jsonLdResult != null) return jsonLdResult;
+
+      // 5. Embedded YouTube iframe inside page.
+      for (final iframe in doc.querySelectorAll('iframe')) {
+        final src = iframe.attributes['src'];
+        if (src != null &&
+            (src.contains('youtube.com/') ||
+                src.contains('youtu.be/') ||
+                src.contains('youtube-nocookie.com/'))) {
+          final ytUri = finalUri.resolve(src);
+          final resolvedYt = await _resolveYouTube(ytUri, isPlaylist: false);
+          if (resolvedYt.isSupported) return resolvedYt;
+        }
+      }
+
+      // 6. oEmbed discovery JSON.
+      final oembedHref = (doc.querySelector(
+                'link[rel="alternate"][type="application/json+oembed"]',
+              ) ??
+              doc.querySelector(
+                'link[rel="alternate"][type="text/json+oembed"]',
+              ))
+          ?.attributes['href'];
+      if (oembedHref != null && oembedHref.trim().isNotEmpty) {
+        final oembedResult = await _tryResolveOembed(
+          finalUri.resolve(oembedHref.trim()),
+          originalUrl: uri.toString(),
+        );
+        if (oembedResult != null) return oembedResult;
+      }
+
+      // 7. OpenGraph / HTML5 Video streams (converted to M4A via FFmpeg `-vn`).
+      final ogVideoType = doc
+              .querySelector('meta[property="og:video:type"]')
+              ?.attributes['content']
+              ?.toLowerCase() ??
+          '';
+      final videoCandidates = <(String? url, bool fromVideoElement)>[
+        (doc.querySelector('video')?.attributes['src'], true),
+        (doc.querySelector('video source')?.attributes['src'], true),
+        (doc.querySelector('source[type^="video/"]')?.attributes['src'], true),
+        (
+          doc
+              .querySelector('meta[property="og:video:secure_url"]')
+              ?.attributes['content'],
+          false,
+        ),
+        (
+          doc.querySelector('meta[property="og:video:url"]')?.attributes['content'],
+          false,
+        ),
+        (
+          doc.querySelector('meta[property="og:video"]')?.attributes['content'],
+          false,
+        ),
+      ];
+      for (final (candidate, fromElement) in videoCandidates) {
+        if (candidate == null || candidate.trim().isEmpty) continue;
+        final resolvedStream = finalUri.resolve(candidate.trim());
+        final cls = classifyUri(resolvedStream);
+        if (cls.source == LinkSource.youtube) {
+          final ytRes =
+              await _resolveYouTube(resolvedStream, isPlaylist: cls.isPlaylist);
+          if (ytRes.isSupported) return ytRes;
+        }
+        final ext = p.extension(resolvedStream.path).toLowerCase();
+        final isDeclaredMedia = fromElement ||
+            _directMediaExtensions.contains(ext) ||
+            ogVideoType.startsWith('video/') ||
+            ogVideoType.startsWith('audio/') ||
+            ogVideoType.contains('mpegurl');
+        if (isDeclaredMedia) {
+          return _buildSingleGeneric(
+            originalUrl: uri.toString(),
+            streamUrl: resolvedStream.toString(),
+            rawTitle:
+                pageTitle ?? _extractFilenameTitle(resolvedStream, null),
+            rawArtist: artist ?? finalUri.host,
+            thumbnailUrl: thumbUrl,
+          );
+        }
+      }
+
+      // 8. Fallback regex scan on unescaped page markup / inline script JSON.
+      final unescapedBody =
+          body.replaceAll(r'\/', '/').replaceAll(r'\u0026', '&');
+      final regexOrder = [
+        RegExp(
+          r'''https?://[^\s"'<>\\]+\.(?:mp3|m4a|wav|flac|aac|ogg|opus)(?:\?[^\s"'<>\\]*)?''',
+          caseSensitive: false,
+        ),
+        RegExp(
+          r'''https?://[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?''',
+          caseSensitive: false,
+        ),
+        RegExp(
+          r'''https?://[^\s"'<>\\]+\.(?:mp4|m4v|webm)(?:\?[^\s"'<>\\]*)?''',
+          caseSensitive: false,
+        ),
+      ];
+      for (final regex in regexOrder) {
+        final match = regex.firstMatch(unescapedBody);
+        if (match != null) {
+          final foundUri = Uri.parse(match.group(0)!);
+          return _buildSingleGeneric(
+            originalUrl: uri.toString(),
+            streamUrl: foundUri.toString(),
+            rawTitle: pageTitle ?? _extractFilenameTitle(foundUri, null),
+            rawArtist: artist ?? finalUri.host,
+            thumbnailUrl: thumbUrl,
+          );
+        }
+      }
+
+      return ResolvedLink.unsupported(
+        originalUrl: uri.toString(),
+        source: LinkSource.generic,
+        message: 'Source not supported — no playable audio stream found on page.',
+      );
+    } catch (e) {
+      return ResolvedLink.unsupported(
+        originalUrl: uri.toString(),
+        source: LinkSource.generic,
+        message: 'Source not supported ($e).',
+      );
+    }
+  }
+
+  ResolvedLink _buildSingleGeneric({
+    required String originalUrl,
+    required String streamUrl,
+    required String rawTitle,
+    required String rawArtist,
+    String? thumbnailUrl,
+    Duration? duration,
+    LinkSource source = LinkSource.generic,
+  }) {
+    final parsed = parseArtistAndTitle(rawTitle, rawArtist);
+    return ResolvedLink(
+      type: ResolvedLinkType.single,
+      source: source,
+      originalUrl: originalUrl,
+      items: [
+        ResolvedTrackMeta(
+          id: _uuid.v4(),
+          sourceUrl: originalUrl,
+          streamUrl: streamUrl,
+          title: parsed.title,
+          artist: parsed.artist,
+          source: source,
+          duration: duration,
+          thumbnailUrl: thumbnailUrl,
+        ),
+      ],
+    );
+  }
+
+  ResolvedLink? _tryResolveBandcamp(
+    dynamic doc, {
+    required Uri finalUri,
+    required String originalUrl,
+    String? fallbackThumb,
+    String? fallbackArtist,
+  }) {
+    try {
+      final element = doc.querySelector('[data-tralbum]');
+      final rawJson = element?.attributes['data-tralbum']?.toString();
+      if (rawJson == null || rawJson.trim().isEmpty) return null;
+      final decoded = json.decode(rawJson);
+      if (decoded is! Map<String, dynamic>) return null;
+
+      final defaultArtist =
+          decoded['artist']?.toString().trim().isNotEmpty == true
+              ? decoded['artist'].toString().trim()
+              : (fallbackArtist ?? finalUri.host);
+      final currentTitle =
+          (decoded['current'] as Map?)?['title']?.toString().trim();
+      final trackInfo = decoded['trackinfo'];
+      if (trackInfo is! List) return null;
+
+      final items = <ResolvedTrackMeta>[];
+      for (final rawTrack in trackInfo) {
+        if (rawTrack is! Map) continue;
+        final fileMap = rawTrack['file'];
+        if (fileMap is! Map || fileMap.isEmpty) continue;
+        final streamUrl = fileMap['mp3-128']?.toString() ??
+            fileMap.values
+                .whereType<String>()
+                .firstWhere((u) => u.startsWith('http'), orElse: () => '');
+        if (streamUrl.isEmpty) continue;
+
+        final rawTitle = rawTrack['title']?.toString() ??
+            currentTitle ??
+            'Bandcamp Track';
+        final secs = (rawTrack['duration'] as num?)?.toDouble();
+        final parsed = parseArtistAndTitle(
+          rawTitle,
+          rawTrack['artist']?.toString() ?? defaultArtist,
+        );
+        items.add(
+          ResolvedTrackMeta(
+            id: _uuid.v4(),
+            sourceUrl: originalUrl,
+            streamUrl: streamUrl,
+            title: parsed.title,
+            artist: parsed.artist,
+            source: LinkSource.generic,
+            duration: (secs != null && secs > 0)
+                ? Duration(milliseconds: (secs * 1000).round())
+                : null,
+            thumbnailUrl: fallbackThumb,
+          ),
+        );
+      }
+
+      if (items.isEmpty) return null;
+      if (items.length == 1) {
+        return ResolvedLink(
+          type: ResolvedLinkType.single,
+          source: LinkSource.generic,
+          originalUrl: originalUrl,
+          items: items,
+        );
+      }
+      return ResolvedLink(
+        type: ResolvedLinkType.playlist,
+        source: LinkSource.generic,
+        originalUrl: originalUrl,
+        playlistTitle:
+            (currentTitle != null && currentTitle.isNotEmpty)
+                ? currentTitle
+                : '$defaultArtist Album',
+        items: items,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  ResolvedLink? _tryResolveJsonLd(
+    dynamic doc, {
+    required Uri finalUri,
+    required String originalUrl,
+    String? fallbackTitle,
+    String? fallbackArtist,
+    String? fallbackThumb,
+  }) {
+    for (final script in doc.querySelectorAll('script[type="application/ld+json"]')) {
+      final raw = script.text?.toString().trim() ?? '';
+      if (raw.isEmpty) continue;
+      try {
+        final decoded = json.decode(raw);
+        final mediaMap = _findJsonLdMediaObject(decoded);
+        if (mediaMap == null) continue;
+        final contentUrl = mediaMap['contentUrl']?.toString() ??
+            (mediaMap['associatedMedia'] is Map
+                ? (mediaMap['associatedMedia'] as Map)['contentUrl']?.toString()
+                : null);
+        if (contentUrl == null || contentUrl.trim().isEmpty) continue;
+
+        final resolved = finalUri.resolve(contentUrl.trim());
+        final name = mediaMap['name']?.toString() ?? fallbackTitle;
+        final artistObj = mediaMap['byArtist'] ?? mediaMap['author'];
+        final jsonArtist = artistObj is Map
+            ? artistObj['name']?.toString()
+            : artistObj?.toString();
+        final thumb = mediaMap['thumbnailUrl']?.toString() ?? fallbackThumb;
+        final duration = _parseIso8601Duration(mediaMap['duration']?.toString());
+
+        return _buildSingleGeneric(
+          originalUrl: originalUrl,
+          streamUrl: resolved.toString(),
+          rawTitle: name ?? _extractFilenameTitle(resolved, null),
+          rawArtist: jsonArtist ?? fallbackArtist ?? finalUri.host,
+          thumbnailUrl: thumb,
+          duration: duration,
+        );
+      } catch (_) {
+        // Ignore malformed JSON-LD block and keep scanning.
+      }
+    }
+    return null;
+  }
+
+  static Map<String, dynamic>? _findJsonLdMediaObject(dynamic node) {
+    if (node is Map) {
+      if (node['contentUrl'] is String &&
+          (node['contentUrl'] as String).trim().isNotEmpty) {
+        return Map<String, dynamic>.from(node);
+      }
+      for (final val in node.values) {
+        final found = _findJsonLdMediaObject(val);
+        if (found != null) return found;
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        final found = _findJsonLdMediaObject(item);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  static Duration? _parseIso8601Duration(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final match = RegExp(
+      r'^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$',
+      caseSensitive: false,
+    ).firstMatch(raw.trim());
+    if (match == null) return null;
+    final hours = int.tryParse(match.group(1) ?? '0') ?? 0;
+    final mins = int.tryParse(match.group(2) ?? '0') ?? 0;
+    final secs = double.tryParse(match.group(3) ?? '0') ?? 0;
+    final totalMs =
+        hours * 3600000 + mins * 60000 + (secs * 1000).round();
+    return totalMs > 0 ? Duration(milliseconds: totalMs) : null;
+  }
+
+  Future<String> _readCappedText(
+    Stream<List<int>>? stream, {
+    required int maxBytes,
+  }) async {
+    if (stream == null) return '';
+    final bytes = <int>[];
+    await for (final chunk in stream) {
+      bytes.addAll(chunk);
+      if (bytes.length >= maxBytes) break;
+    }
+    return utf8.decode(bytes, allowMalformed: true);
+  }
+
+  Future<ResolvedLink?> _tryResolveOembed(
+    Uri oembedUri, {
+    required String originalUrl,
+  }) async {
+    try {
+      final res = await _dio.getUri<dynamic>(oembedUri);
+      final Map<String, dynamic> jsonMap = res.data is Map<String, dynamic>
+          ? res.data as Map<String, dynamic>
+          : json.decode(res.data.toString()) as Map<String, dynamic>;
+
+      final htmlSnippet = jsonMap['html']?.toString() ?? '';
+      final iframeDoc = html_parser.parse(htmlSnippet);
+      final iframeSrc = iframeDoc.querySelector('iframe')?.attributes['src'];
+      if (iframeSrc != null &&
+          (iframeSrc.contains('youtube.com/') ||
+              iframeSrc.contains('youtu.be/'))) {
+        final ytRes = await _resolveYouTube(
+          oembedUri.resolve(iframeSrc),
+          isPlaylist: false,
+        );
+        if (ytRes.isSupported) return ytRes;
+      }
+
+      final audioUrl =
+          jsonMap['url']?.toString() ?? jsonMap['audio_url']?.toString();
+      if (audioUrl != null &&
+          _directAudioExtensions.contains(
+              p.extension(Uri.tryParse(audioUrl)?.path ?? '').toLowerCase())) {
+        final parsed = parseArtistAndTitle(
+          jsonMap['title']?.toString() ?? 'Audio Track',
+          jsonMap['author_name']?.toString() ?? oembedUri.host,
+        );
+        return ResolvedLink(
+          type: ResolvedLinkType.single,
+          source: LinkSource.generic,
+          originalUrl: originalUrl,
+          items: [
+            ResolvedTrackMeta(
+              id: _uuid.v4(),
+              sourceUrl: originalUrl,
+              streamUrl: audioUrl,
+              title: parsed.title,
+              artist: parsed.artist,
+              source: LinkSource.generic,
+              thumbnailUrl: jsonMap['thumbnail_url']?.toString(),
+            ),
+          ],
+        );
+      }
+    } catch (_) {
+      // Ignore oEmbed failure and allow caller fallback.
+    }
+    return null;
+  }
+
+  String _extractFilenameTitle(Uri uri, String? contentDisposition) {
+    if (contentDisposition != null) {
+      final match = RegExp(r'filename="?([^";]+)"?', caseSensitive: false)
+          .firstMatch(contentDisposition);
+      if (match != null) {
+        final name = p.basenameWithoutExtension(match.group(1)!).trim();
+        if (name.isNotEmpty) return name;
+      }
+    }
+    if (uri.pathSegments.isNotEmpty) {
+      final last = Uri.decodeComponent(uri.pathSegments.last);
+      final withoutExt = p.basenameWithoutExtension(last).trim();
+      if (withoutExt.isNotEmpty) return withoutExt;
+    }
+    return 'Audio Track';
+  }
+}

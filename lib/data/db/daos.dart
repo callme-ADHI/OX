@@ -1,0 +1,530 @@
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/app_profile.dart';
+import '../models/download_task.dart';
+import '../models/playlist.dart';
+import '../models/song.dart';
+import 'ox_database.dart';
+import 'tables.dart';
+
+part 'daos.g.dart';
+
+const _uuid = Uuid();
+
+@DriftAccessor(tables: [Songs, PlaylistTracks, PlayHistories, AppSettings])
+class SongDao extends DatabaseAccessor<OxDatabase> with _$SongDaoMixin {
+  SongDao(super.db);
+
+  Song _mapRow(SongRow row) {
+    return Song(
+      id: row.id,
+      filePath: row.filePath,
+      title: row.title,
+      artist: row.artist,
+      album: row.album,
+      duration: Duration(milliseconds: row.durationMs),
+      artworkPath: row.artworkPath,
+      sourceUrl: row.sourceUrl,
+      deviceAudioId: row.deviceAudioId,
+      addedAt: row.addedAt,
+      playCount: row.playCount,
+      lastPlayedAt: row.lastPlayedAt,
+    );
+  }
+
+  Stream<List<Song>> watchAllSongs() {
+    return (select(songs)
+          ..orderBy([
+            (t) => OrderingTerm.asc(t.title.lower()),
+            (t) => OrderingTerm.desc(t.addedAt),
+          ]))
+        .watch()
+        .map((rows) => rows.map(_mapRow).toList());
+  }
+
+  Stream<List<Song>> watchFrequentlyPlayed({int limit = 15}) {
+    return (select(songs)
+          ..where((t) => t.playCount.isBiggerThanValue(0))
+          ..orderBy([
+            (t) => OrderingTerm.desc(t.playCount),
+            (t) => OrderingTerm.desc(t.lastPlayedAt),
+          ])
+          ..limit(limit))
+        .watch()
+        .map((rows) => rows.map(_mapRow).toList());
+  }
+
+  Future<Song?> getSongById(String id) async {
+    final row =
+        await (select(songs)..where((t) => t.id.equals(id))).getSingleOrNull();
+    return row == null ? null : _mapRow(row);
+  }
+
+  Future<Song?> getSongByFilePath(String path) async {
+    final row = await (select(songs)..where((t) => t.filePath.equals(path)))
+        .getSingleOrNull();
+    return row == null ? null : _mapRow(row);
+  }
+
+  Future<Song?> getSongByDeviceAudioId(int deviceAudioId) async {
+    final row = await (select(songs)
+          ..where((t) => t.deviceAudioId.equals(deviceAudioId)))
+        .getSingleOrNull();
+    return row == null ? null : _mapRow(row);
+  }
+
+  Future<Song> upsertSong(Song song) async {
+    final existingByPath = await getSongByFilePath(song.filePath);
+    if (existingByPath != null && existingByPath.id != song.id) {
+      return existingByPath;
+    }
+    if (song.deviceAudioId != null) {
+      final existingByDevice =
+          await getSongByDeviceAudioId(song.deviceAudioId!);
+      if (existingByDevice != null && existingByDevice.id != song.id) {
+        return existingByDevice;
+      }
+    }
+
+    await into(songs).insertOnConflictUpdate(
+      SongsCompanion(
+        id: Value(song.id),
+        filePath: Value(song.filePath),
+        title: Value(song.title),
+        artist: Value(song.artist),
+        album: Value(song.album),
+        durationMs: Value(song.duration.inMilliseconds),
+        artworkPath: Value(song.artworkPath),
+        sourceUrl: Value(song.sourceUrl),
+        deviceAudioId: Value(song.deviceAudioId),
+        addedAt: Value(song.addedAt),
+        playCount: Value(song.playCount),
+        lastPlayedAt: Value(song.lastPlayedAt),
+      ),
+    );
+    return song;
+  }
+
+  Future<void> deleteSong(String id) async {
+    await transaction(() async {
+      await (delete(songs)..where((t) => t.id.equals(id))).go();
+      await (delete(playlistTracks)..where((t) => t.songId.equals(id))).go();
+      await (delete(playHistories)..where((t) => t.songId.equals(id))).go();
+      await (update(appSettings)..where((t) => t.lastPlayedSongId.equals(id)))
+          .write(
+        const AppSettingsCompanion(
+          lastPlayedSongId: Value(null),
+          lastPlayedPositionMs: Value(0),
+        ),
+      );
+    });
+  }
+
+  Future<void> recordPlay(String songId, double listenedFraction) async {
+    final now = DateTime.now();
+    await transaction(() async {
+      final existing = await (select(songs)..where((t) => t.id.equals(songId)))
+          .getSingleOrNull();
+      if (existing == null) return;
+      await (update(songs)..where((t) => t.id.equals(songId))).write(
+        SongsCompanion(
+          playCount: Value(existing.playCount + 1),
+          lastPlayedAt: Value(now),
+        ),
+      );
+      await into(playHistories).insert(
+        PlayHistoriesCompanion.insert(
+          songId: songId,
+          playedAt: now,
+          listenedFraction: listenedFraction,
+        ),
+      );
+    });
+  }
+}
+
+@DriftAccessor(tables: [Playlists, PlaylistTracks])
+class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
+  PlaylistDao(super.db);
+
+  Stream<List<Playlist>> watchAllPlaylists() {
+    final query = customSelect(
+      '''
+      SELECT p.id AS p_id,
+             p.name AS p_name,
+             p.custom_cover_path AS p_cover,
+             p.created_at AS p_created,
+             pt.song_id AS pt_song_id
+      FROM playlists p
+      LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+      ORDER BY p.created_at DESC, pt.position ASC
+      ''',
+      readsFrom: {playlists, playlistTracks},
+    );
+
+    return query.watch().map((rows) {
+      final map = <String, _PlaylistAccumulator>{};
+      for (final row in rows) {
+        final pid = row.read<String>('p_id');
+        final acc = map.putIfAbsent(
+          pid,
+          () => _PlaylistAccumulator(
+            id: pid,
+            name: row.read<String>('p_name'),
+            customCoverPath: row.readNullable<String>('p_cover'),
+            createdAt: row.read<DateTime>('p_created'),
+          ),
+        );
+        final songId = row.readNullable<String>('pt_song_id');
+        if (songId != null) {
+          acc.songIds.add(songId);
+        }
+      }
+      return map.values.map((a) => a.toModel()).toList();
+    });
+  }
+
+  Stream<Playlist?> watchPlaylist(String playlistId) {
+    return watchAllPlaylists().map((list) {
+      for (final p in list) {
+        if (p.id == playlistId) return p;
+      }
+      return null;
+    });
+  }
+
+  Future<Playlist> createPlaylist(
+    String name, {
+    List<String> initialSongIds = const [],
+  }) async {
+    final id = _uuid.v4();
+    final now = DateTime.now();
+    await transaction(() async {
+      await into(playlists).insert(
+        PlaylistsCompanion.insert(
+          id: id,
+          name: name.trim(),
+          createdAt: now,
+        ),
+      );
+      for (var i = 0; i < initialSongIds.length; i++) {
+        await into(playlistTracks).insert(
+          PlaylistTracksCompanion.insert(
+            playlistId: id,
+            songId: initialSongIds[i],
+            position: i,
+          ),
+        );
+      }
+    });
+    return Playlist(
+      id: id,
+      name: name.trim(),
+      songIds: List<String>.from(initialSongIds),
+      createdAt: now,
+    );
+  }
+
+  Future<void> renamePlaylist(String id, String name) async {
+    await (update(playlists)..where((t) => t.id.equals(id)))
+        .write(PlaylistsCompanion(name: Value(name.trim())));
+  }
+
+  Future<void> setCustomCover(String id, String? path) async {
+    await (update(playlists)..where((t) => t.id.equals(id)))
+        .write(PlaylistsCompanion(customCoverPath: Value(path)));
+  }
+
+  Future<void> deletePlaylist(String id) async {
+    await transaction(() async {
+      await (delete(playlistTracks)..where((t) => t.playlistId.equals(id)))
+          .go();
+      await (delete(playlists)..where((t) => t.id.equals(id))).go();
+    });
+  }
+
+  Future<bool> addSongToPlaylist(String playlistId, String songId) async {
+    return transaction(() async {
+      final existing = await (select(playlistTracks)
+            ..where((t) => t.playlistId.equals(playlistId))
+            ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+          .get();
+      if (existing.any((e) => e.songId == songId)) {
+        return false;
+      }
+      await into(playlistTracks).insert(
+        PlaylistTracksCompanion.insert(
+          playlistId: playlistId,
+          songId: songId,
+          position: existing.length,
+        ),
+      );
+      return true;
+    });
+  }
+
+  Future<void> removeSongAt(String playlistId, int index) async {
+    await transaction(() async {
+      final existing = await (select(playlistTracks)
+            ..where((t) => t.playlistId.equals(playlistId))
+            ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+          .get();
+      if (index < 0 || index >= existing.length) return;
+      final remaining = List<PlaylistTrackRow>.from(existing)..removeAt(index);
+      await (delete(playlistTracks)..where((t) => t.playlistId.equals(playlistId)))
+          .go();
+      for (var i = 0; i < remaining.length; i++) {
+        await into(playlistTracks).insert(
+          PlaylistTracksCompanion.insert(
+            playlistId: playlistId,
+            songId: remaining[i].songId,
+            position: i,
+          ),
+        );
+      }
+    });
+  }
+
+  Future<void> reorderTracks(
+    String playlistId,
+    int oldIndex,
+    int newIndex, {
+    bool adjustNewIndex = true,
+  }) async {
+    await transaction(() async {
+      final existing = await (select(playlistTracks)
+            ..where((t) => t.playlistId.equals(playlistId))
+            ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+          .get();
+      if (oldIndex < 0 || oldIndex >= existing.length) return;
+      var targetIndex = newIndex;
+      if (adjustNewIndex && targetIndex > oldIndex) {
+        targetIndex -= 1;
+      }
+      if (targetIndex < 0 || targetIndex >= existing.length) return;
+
+      final reordered = List<PlaylistTrackRow>.from(existing);
+      final moved = reordered.removeAt(oldIndex);
+      reordered.insert(targetIndex, moved);
+
+      await (delete(playlistTracks)..where((t) => t.playlistId.equals(playlistId)))
+          .go();
+      for (var i = 0; i < reordered.length; i++) {
+        await into(playlistTracks).insert(
+          PlaylistTracksCompanion.insert(
+            playlistId: playlistId,
+            songId: reordered[i].songId,
+            position: i,
+          ),
+        );
+      }
+    });
+  }
+}
+
+class _PlaylistAccumulator {
+  _PlaylistAccumulator({
+    required this.id,
+    required this.name,
+    required this.customCoverPath,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String name;
+  final String? customCoverPath;
+  final DateTime createdAt;
+  final List<String> songIds = [];
+
+  Playlist toModel() => Playlist(
+        id: id,
+        name: name,
+        songIds: List<String>.unmodifiable(songIds),
+        createdAt: createdAt,
+        customCoverPath: customCoverPath,
+      );
+}
+
+@DriftAccessor(tables: [DownloadTasks])
+class DownloadDao extends DatabaseAccessor<OxDatabase> with _$DownloadDaoMixin {
+  DownloadDao(super.db);
+
+  DownloadTask _mapRow(DownloadTaskRow row) {
+    final status = TaskStatus.values.firstWhere(
+      (s) => s.name == row.status,
+      orElse: () => TaskStatus.failed,
+    );
+    return DownloadTask(
+      id: row.id,
+      sourceUrl: row.sourceUrl,
+      title: row.title,
+      artist: row.artist,
+      thumbnailUrl: row.thumbnailUrl,
+      duration:
+          row.durationMs == null ? null : Duration(milliseconds: row.durationMs!),
+      status: status,
+      progress: row.progress,
+      errorMessage: row.errorMessage,
+      songId: row.songId,
+      createdAt: row.createdAt,
+    );
+  }
+
+  Stream<List<DownloadTask>> watchAllTasks() {
+    return (select(downloadTasks)
+          ..orderBy([(t) => OrderingTerm.desc(t.createdAt)]))
+        .watch()
+        .map((rows) => rows.map(_mapRow).toList());
+  }
+
+  Future<DownloadTask?> getTask(String id) async {
+    final row = await (select(downloadTasks)..where((t) => t.id.equals(id)))
+        .getSingleOrNull();
+    return row == null ? null : _mapRow(row);
+  }
+
+  Future<void> upsertTask(DownloadTask task) async {
+    await into(downloadTasks).insertOnConflictUpdate(
+      DownloadTasksCompanion(
+        id: Value(task.id),
+        sourceUrl: Value(task.sourceUrl),
+        title: Value(task.title),
+        artist: Value(task.artist),
+        thumbnailUrl: Value(task.thumbnailUrl),
+        durationMs: Value(task.duration?.inMilliseconds),
+        status: Value(task.status.name),
+        progress: Value(task.progress),
+        errorMessage: Value(task.errorMessage),
+        songId: Value(task.songId),
+        createdAt: Value(task.createdAt),
+      ),
+    );
+  }
+
+  Future<void> updateProgress(
+    String id,
+    double progress, {
+    TaskStatus? status,
+  }) async {
+    await (update(downloadTasks)..where((t) => t.id.equals(id))).write(
+      DownloadTasksCompanion(
+        progress: Value(progress.clamp(0.0, 1.0)),
+        status: status == null ? const Value.absent() : Value(status.name),
+      ),
+    );
+  }
+
+  Future<void> markCompleted(String id, String songId) async {
+    await (update(downloadTasks)..where((t) => t.id.equals(id))).write(
+      DownloadTasksCompanion(
+        status: Value(TaskStatus.completed.name),
+        progress: const Value(1.0),
+        errorMessage: const Value(null),
+        songId: Value(songId),
+      ),
+    );
+  }
+
+  Future<void> markFailed(String id, String errorMessage) async {
+    await (update(downloadTasks)..where((t) => t.id.equals(id))).write(
+      DownloadTasksCompanion(
+        status: Value(TaskStatus.failed.name),
+        errorMessage: Value(errorMessage),
+      ),
+    );
+  }
+
+  Future<void> markCancelled(String id) async {
+    await (update(downloadTasks)..where((t) => t.id.equals(id))).write(
+      DownloadTasksCompanion(
+        status: Value(TaskStatus.cancelled.name),
+        errorMessage: const Value('Cancelled'),
+      ),
+    );
+  }
+
+  Future<void> deleteTask(String id) async {
+    await (delete(downloadTasks)..where((t) => t.id.equals(id))).go();
+  }
+
+  Future<void> clearHistory() async {
+    await (delete(downloadTasks)
+          ..where(
+            (t) => t.status.isIn([
+              TaskStatus.completed.name,
+              TaskStatus.failed.name,
+              TaskStatus.cancelled.name,
+            ]),
+          ))
+        .go();
+  }
+}
+
+@DriftAccessor(tables: [AppSettings])
+class ProfileDao extends DatabaseAccessor<OxDatabase> with _$ProfileDaoMixin {
+  ProfileDao(super.db);
+
+  Future<void> _ensureRow() async {
+    await into(appSettings).insert(
+      const AppSettingsCompanion(
+        id: Value(1),
+        hapticsEnabled: Value(true),
+        radialSoundEnabled: Value(true),
+      ),
+      mode: InsertMode.insertOrIgnore,
+    );
+  }
+
+  Stream<AppProfile> watchProfile() async* {
+    await _ensureRow();
+    yield* (select(appSettings)..where((t) => t.id.equals(1)))
+        .watchSingleOrNull()
+        .map((row) {
+      if (row == null) return const AppProfile();
+      return AppProfile(
+        hapticsEnabled: row.hapticsEnabled,
+        radialSoundEnabled: row.radialSoundEnabled,
+        lastPlayedSongId: row.lastPlayedSongId,
+        lastPlayedPosition: Duration(milliseconds: row.lastPlayedPositionMs),
+      );
+    });
+  }
+
+  Future<AppProfile> getProfile() async {
+    await _ensureRow();
+    final row = await (select(appSettings)..where((t) => t.id.equals(1)))
+        .getSingleOrNull();
+    if (row == null) return const AppProfile();
+    return AppProfile(
+      hapticsEnabled: row.hapticsEnabled,
+      radialSoundEnabled: row.radialSoundEnabled,
+      lastPlayedSongId: row.lastPlayedSongId,
+      lastPlayedPosition: Duration(milliseconds: row.lastPlayedPositionMs),
+    );
+  }
+
+  Future<void> setHapticsEnabled(bool enabled) async {
+    await _ensureRow();
+    await (update(appSettings)..where((t) => t.id.equals(1))).write(
+      AppSettingsCompanion(hapticsEnabled: Value(enabled)),
+    );
+  }
+
+  Future<void> setRadialSoundEnabled(bool enabled) async {
+    await _ensureRow();
+    await (update(appSettings)..where((t) => t.id.equals(1))).write(
+      AppSettingsCompanion(radialSoundEnabled: Value(enabled)),
+    );
+  }
+
+  Future<void> saveLastPlayed(String? songId, Duration position) async {
+    await _ensureRow();
+    await (update(appSettings)..where((t) => t.id.equals(1))).write(
+      AppSettingsCompanion(
+        lastPlayedSongId: Value(songId),
+        lastPlayedPositionMs: Value(position.inMilliseconds),
+      ),
+    );
+  }
+}

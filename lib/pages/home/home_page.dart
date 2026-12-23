@@ -1,0 +1,291 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/constants/ox_constants.dart';
+import '../../core/providers/providers.dart';
+import '../../core/theme/ox_theme.dart';
+import '../../data/models/song.dart';
+import '../../widgets/artwork_view.dart';
+
+class HomePage extends ConsumerWidget {
+  const HomePage({
+    super.key,
+    required this.onOpenPlay,
+  });
+
+  final VoidCallback onOpenPlay;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final playback = ref.watch(playbackProvider);
+    final freqSongsAsync = ref.watch(frequentlyPlayedProvider);
+    final freqSongs = freqSongsAsync.value ?? const <Song>[];
+    final currentSong = playback.currentSong;
+
+    return SafeArea(
+      bottom: false,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(
+          20,
+          24,
+          20,
+          OxConstants.listBottomClearance,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Ox',
+              style: TextStyle(
+                color: OxColors.textPrimary,
+                fontSize: 34,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -1.2,
+              ),
+            ),
+            const SizedBox(height: 24),
+
+            // Block 1: Now Playing / Last Stopped card.
+            _NowPlayingCard(
+              song: currentSong,
+              isPlaying: playback.isPlaying,
+              progress: playback.progress,
+              onTap: currentSong == null ? null : onOpenPlay,
+            ),
+
+            const SizedBox(height: 36),
+
+            // Block 2: Frequently Played horizontal row.
+            const Text(
+              'Frequently Played',
+              style: TextStyle(
+                color: OxColors.textPrimary,
+                fontSize: 19,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.4,
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (freqSongs.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  'Tracks you play regularly will appear here.',
+                  style: TextStyle(
+                    color: OxColors.textSecondary,
+                    fontSize: 13.5,
+                  ),
+                ),
+              )
+            else
+              SizedBox(
+                height: 184,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: freqSongs.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 14),
+                  itemBuilder: (context, index) {
+                    final song = freqSongs[index];
+                    return GestureDetector(
+                      onTap: () async {
+                        await ref.read(playerServiceProvider).playSongList(
+                              freqSongs,
+                              initialIndex: index,
+                            );
+                        onOpenPlay();
+                      },
+                      child: SizedBox(
+                        width: 138,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            ArtworkView(
+                              artworkPath: song.artworkPath,
+                              size: 138,
+                              borderRadius: 10,
+                              iconSize: 42,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              song.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: OxColors.textPrimary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: -0.2,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NowPlayingCard extends StatelessWidget {
+  const _NowPlayingCard({
+    required this.song,
+    required this.isPlaying,
+    required this.progress,
+    required this.onTap,
+  });
+
+  final Song? song;
+  final bool isPlaying;
+  final double progress;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    if (song == null) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: OxColors.surface,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: const Row(
+          children: [
+            ArtworkView(
+              size: 64,
+              borderRadius: 10,
+              iconSize: 28,
+            ),
+            SizedBox(width: 18),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Nothing played yet',
+                    style: TextStyle(
+                      color: OxColors.textPrimary,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                  SizedBox(height: 4),
+                  Text(
+                    'Hold the bottom bar to browse songs or downloads.',
+                    style: TextStyle(
+                      color: OxColors.textSecondary,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Material(
+      color: OxColors.surface,
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(18),
+              child: Row(
+                children: [
+                  ArtworkView(
+                    artworkPath: song!.artworkPath,
+                    size: 76,
+                    borderRadius: 12,
+                    iconSize: 32,
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: isPlaying
+                                    ? OxColors.accent
+                                    : OxColors.textSecondary,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              isPlaying ? 'NOW PLAYING' : 'LAST STOPPED',
+                              style: TextStyle(
+                                color: isPlaying
+                                    ? OxColors.accent
+                                    : OxColors.textSecondary,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.0,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          song!.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: OxColors.textPrimary,
+                            fontSize: 19,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.4,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          song!.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: OxColors.textSecondary,
+                            fontSize: 14,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: OxColors.textSecondary,
+                  ),
+                ],
+              ),
+            ),
+            SizedBox(
+              height: 3,
+              child: LinearProgressIndicator(
+                value: progress,
+                backgroundColor: OxColors.track,
+                valueColor:
+                    const AlwaysStoppedAnimation<Color>(OxColors.accent),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

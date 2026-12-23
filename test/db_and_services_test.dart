@@ -1,0 +1,717 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ox/data/db/ox_database.dart';
+import 'package:ox/data/models/download_task.dart';
+import 'package:ox/data/models/resolved_link.dart';
+import 'package:ox/data/models/song.dart';
+import 'package:ox/data/services/audio_query_service.dart';
+import 'package:ox/data/services/download_service.dart';
+import 'package:ox/data/services/link_resolver.dart';
+import 'package:ox/data/services/player_service.dart';
+
+class _FakeHttpAdapter implements HttpClientAdapter {
+  _FakeHttpAdapter(this.handler);
+
+  final Future<ResponseBody> Function(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+  ) handler;
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      handler(options, requestStream);
+}
+
+void main() {
+  group('OxDatabase & DAOs', () {
+    late OxDatabase db;
+
+    setUp(() {
+      db = OxDatabase.forTesting(NativeDatabase.memory());
+    });
+
+    tearDown(() async {
+      await db.close();
+    });
+
+    test('SongDao upserts, deduplicates, and tracks >30% play counts', () async {
+      final s1 = Song(
+        id: 's1',
+        filePath: '/music/alpha.mp3',
+        title: 'Alpha',
+        artist: 'Artist A',
+        duration: const Duration(minutes: 3),
+        addedAt: DateTime(2026, 1, 1),
+      );
+      final s2 = Song(
+        id: 's2',
+        filePath: '/music/beta.mp3',
+        title: 'Beta',
+        artist: 'Artist B',
+        duration: const Duration(minutes: 4),
+        addedAt: DateTime(2026, 1, 2),
+      );
+
+      await db.songDao.upsertSong(s1);
+      await db.songDao.upsertSong(s2);
+
+      // Duplicate filePath returns existing record rather than inserting a second row.
+      final dup = await db.songDao.upsertSong(
+        s1.copyWith(id: 's1_dup'),
+      );
+      expect(dup.id, 's1');
+
+      final all = await db.songDao.watchAllSongs().first;
+      expect(all.length, 2);
+
+      await db.songDao.recordPlay('s2', 0.65);
+      await db.songDao.recordPlay('s2', 0.90);
+      await db.songDao.recordPlay('s1', 0.50);
+
+      final freq = await db.songDao.watchFrequentlyPlayed().first;
+      expect(freq.map((e) => e.id).toList(), ['s2', 's1']);
+      expect(freq.first.playCount, 2);
+    });
+
+    test('PlaylistDao creates, adds, reorders, sets cover, and deletes',
+        () async {
+      final pl = await db.playlistDao.createPlaylist(
+        'Late Night',
+        initialSongIds: ['a', 'b'],
+      );
+      expect(pl.songIds, ['a', 'b']);
+
+      final addedC = await db.playlistDao.addSongToPlaylist(pl.id, 'c');
+      final addedDup = await db.playlistDao.addSongToPlaylist(pl.id, 'b');
+      expect(addedC, isTrue);
+      expect(addedDup, isFalse);
+
+      await db.playlistDao.reorderTracks(pl.id, 0, 3);
+      await db.playlistDao.setCustomCover(pl.id, '/tmp/cover.jpg');
+      await db.playlistDao.renamePlaylist(pl.id, 'Midnight Drive');
+
+      final updated = await db.playlistDao.watchPlaylist(pl.id).first;
+      expect(updated, isNotNull);
+      expect(updated!.name, 'Midnight Drive');
+      expect(updated.customCoverPath, '/tmp/cover.jpg');
+      expect(updated.songIds, ['b', 'c', 'a']);
+
+      await db.playlistDao.removeSongAt(pl.id, 1);
+      final afterRemove = await db.playlistDao.watchPlaylist(pl.id).first;
+      expect(afterRemove!.songIds, ['b', 'a']);
+
+      await db.playlistDao.deletePlaylist(pl.id);
+      final afterDelete = await db.playlistDao.watchAllPlaylists().first;
+      expect(afterDelete, isEmpty);
+    });
+
+    test('ProfileDao persists haptics, radial sound, and last stopped', () async {
+      final initial = await db.profileDao.getProfile();
+      expect(initial.hapticsEnabled, isTrue);
+      expect(initial.radialSoundEnabled, isTrue);
+
+      await db.profileDao.setHapticsEnabled(false);
+      await db.profileDao.setRadialSoundEnabled(false);
+      await db.profileDao.saveLastPlayed('song-9', const Duration(seconds: 42));
+
+      final updated = await db.profileDao.getProfile();
+      expect(updated.hapticsEnabled, isFalse);
+      expect(updated.radialSoundEnabled, isFalse);
+      expect(updated.lastPlayedSongId, 'song-9');
+      expect(updated.lastPlayedPosition, const Duration(seconds: 42));
+    });
+  });
+
+  group('LinkResolver', () {
+    test('classifies YouTube, direct audio, and generic URLs accurately', () {
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+        ),
+        (source: LinkSource.youtube, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://youtu.be/dQw4w9WgXcQ'),
+        ),
+        (source: LinkSource.youtube, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://youtube.com/playlist?list=PL123456'),
+        ),
+        (source: LinkSource.youtube, isPlaylist: true),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://youtube.com/watch?v=abc&list=PL123456'),
+        ),
+        (source: LinkSource.youtube, isPlaylist: true),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ'),
+        ),
+        (source: LinkSource.youtube, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.extractYouTubeVideoId(
+          Uri.parse('https://youtube.com/shorts/dQw4w9WgXcQ?si=tracking123'),
+        ),
+        'dQw4w9WgXcQ',
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://cdn.example.com/tracks/Daft%20Punk%20-%20Veridis.mp3'),
+        ),
+        (source: LinkSource.direct, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://music.example.org/track/99'),
+        ),
+        (source: LinkSource.generic, isPlaylist: false),
+      );
+    });
+
+    test('resolves direct mp3 via HEAD/Range fallback and generic audio stream',
+        () async {
+      final dio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          if (options.uri.path == '/blocked-head.mp3') {
+            if (options.method == 'HEAD') {
+              return ResponseBody.fromString('', 405);
+            }
+            return ResponseBody.fromString(
+              '',
+              206,
+              headers: {
+                Headers.contentTypeHeader: ['audio/mpeg'],
+              },
+            );
+          }
+          if (options.uri.path == '/stream-audio') {
+            return ResponseBody.fromBytes(
+              utf8.encode('AUDIO_STREAM'),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['audio/mpeg'],
+                Headers.contentLengthHeader: ['12345'],
+              },
+            );
+          }
+          if (options.uri.path.endsWith('.mp3')) {
+            return ResponseBody.fromString(
+              '',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['audio/mpeg'],
+                Headers.contentLengthHeader: ['4096000'],
+              },
+            );
+          }
+          if (options.uri.path == '/with-audio') {
+            return ResponseBody.fromString(
+              '''
+              <html>
+                <head>
+                  <meta property="og:title" content="Artist X - Dreamline" />
+                  <meta property="og:audio" content="/stream/dreamline.m4a" />
+                </head>
+              </html>
+              ''',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+              },
+            );
+          }
+          return ResponseBody.fromString(
+            '<html><body><p>Plain blog post</p></body></html>',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/html'],
+            },
+          );
+        });
+
+      final resolver = LinkResolver(dio: dio);
+
+      final direct = await resolver
+          .resolve('https://cdn.example.com/Artist%20A%20-%20Skyline.mp3');
+      expect(direct.isSupported, isTrue);
+      expect(direct.source, LinkSource.direct);
+      expect(direct.items.first.title, 'Skyline');
+      expect(direct.items.first.artist, 'Artist A');
+      expect(direct.items.first.contentLength, 4096000);
+
+      final rangeFallback =
+          await resolver.resolve('https://cdn.example.com/blocked-head.mp3');
+      expect(rangeFallback.isSupported, isTrue);
+      expect(rangeFallback.source, LinkSource.direct);
+
+      final streamRedirect =
+          await resolver.resolve('https://site.example.com/stream-audio');
+      expect(streamRedirect.isSupported, isTrue);
+      expect(streamRedirect.source, LinkSource.direct);
+      expect(streamRedirect.items.first.contentLength, 12345);
+
+      final genericOk =
+          await resolver.resolve('https://site.example.com/with-audio');
+      expect(genericOk.isSupported, isTrue);
+      expect(genericOk.source, LinkSource.generic);
+      expect(genericOk.items.first.title, 'Dreamline');
+      expect(genericOk.items.first.artist, 'Artist X');
+      expect(
+        genericOk.items.first.streamUrl,
+        'https://site.example.com/stream/dreamline.m4a',
+      );
+
+      final genericUnsupported =
+          await resolver.resolve('https://site.example.com/no-audio');
+      expect(genericUnsupported.isSupported, isFalse);
+      expect(genericUnsupported.type, ResolvedLinkType.unsupported);
+      expect(genericUnsupported.errorMessage, contains('not supported'));
+    });
+
+    test('normalizes share-sheet text, cloud links, Bandcamp, JSON-LD, video, and RSS feeds',
+        () async {
+      expect(
+        LinkResolver.normalizeUri(
+          'Check out Daft Punk https://youtu.be/dQw4w9WgXcQ?si=share!',
+        ).toString(),
+        'https://youtu.be/dQw4w9WgXcQ?si=share',
+      );
+      expect(
+        LinkResolver.normalizeUri('Artist - Song youtu.be/dQw4w9WgXcQ')
+            .toString(),
+        'https://youtu.be/dQw4w9WgXcQ',
+      );
+      expect(
+        LinkResolver.normalizeUri(
+          'https://www.dropbox.com/s/xyz123/track.mp3?dl=0',
+        ).toString(),
+        'https://www.dropbox.com/s/xyz123/track.mp3?dl=1',
+      );
+      expect(
+        LinkResolver.normalizeUri(
+          'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view?usp=sharing',
+        ).toString(),
+        'https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQr',
+      );
+      expect(LinkResolver.normalizeUri('not a valid link'), isNull);
+      expect(
+        LinkResolver.classifyUri(Uri.parse('https://cdn.example.com/v.mp4')),
+        (source: LinkSource.direct, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(Uri.parse('https://cdn.example.com/live.m3u8')),
+        (source: LinkSource.direct, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ'),
+        ),
+        (source: LinkSource.youtube, isPlaylist: false),
+      );
+
+      final bandcampTralbum = jsonEncode({
+        'artist': 'Analog Kid',
+        'current': {'title': 'Night Tape EP'},
+        'trackinfo': [
+          {
+            'title': 'Side A',
+            'duration': 182.5,
+            'file': {'mp3-128': 'https://t4.bcbits.com/stream/side_a.mp3'},
+          },
+          {
+            'title': 'Side B',
+            'duration': 210.0,
+            'file': {'mp3-128': 'https://t4.bcbits.com/stream/side_b.mp3'},
+          },
+        ],
+      }).replaceAll('"', '&quot;');
+
+      final dio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          switch (options.uri.path) {
+            case '/bandcamp-album':
+              return ResponseBody.fromString(
+                '<html><div id="player" data-tralbum="$bandcampTralbum"></div></html>',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+                },
+              );
+            case '/jsonld-track':
+              return ResponseBody.fromString(
+                '''
+                <html>
+                  <head>
+                    <script type="application/ld+json">
+                      {
+                        "@type": "MusicRecording",
+                        "name": "Chrome Horizon",
+                        "byArtist": {"name": "Velvet Synth"},
+                        "duration": "PT3M45S",
+                        "contentUrl": "https://cdn.example.com/chrome.m4a"
+                      }
+                    </script>
+                  </head>
+                </html>
+                ''',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['text/html'],
+                },
+              );
+            case '/html5-video':
+              return ResponseBody.fromString(
+                '<html><title>Neon Clip</title><body><video><source src="/media/neon.mp4" type="video/mp4"></video></body></html>',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['text/html'],
+                },
+              );
+            case '/podcast-rss':
+              return ResponseBody.fromString(
+                '''
+                <rss><channel><title>Synth Podcast</title>
+                  <item><title>Ep 1</title><enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" /></item>
+                  <item><title>Ep 2</title><enclosure url="https://cdn.example.com/ep2.mp3" type="audio/mpeg" /></item>
+                </channel></rss>
+                ''',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['application/rss+xml'],
+                },
+              );
+            case '/inline-hls':
+              return ResponseBody.fromString(
+                r'<html><title>Radio Stream</title><script>var url="https:\/\/cdn.example.com\/live\/master.m3u8?token=abc";</script></html>',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['text/html'],
+                },
+              );
+            case '/direct-video':
+              return ResponseBody.fromString(
+                'VIDEO_BYTES',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['video/mp4'],
+                  Headers.contentLengthHeader: ['2048000'],
+                },
+              );
+          }
+          return ResponseBody.fromString('<html></html>', 404);
+        });
+
+      final resolver = LinkResolver(dio: dio);
+
+      final bc = await resolver.resolve('https://band.example.com/bandcamp-album');
+      expect(bc.isSupported, isTrue);
+      expect(bc.type, ResolvedLinkType.playlist);
+      expect(bc.playlistTitle, 'Night Tape EP');
+      expect(bc.items.length, 2);
+      expect(bc.items.first.artist, 'Analog Kid');
+      expect(bc.items.first.duration?.inMilliseconds, 182500);
+
+      final jsonLd = await resolver.resolve('https://site.example.com/jsonld-track');
+      expect(jsonLd.isSupported, isTrue);
+      expect(jsonLd.items.first.title, 'Chrome Horizon');
+      expect(jsonLd.items.first.artist, 'Velvet Synth');
+      expect(jsonLd.items.first.duration, const Duration(minutes: 3, seconds: 45));
+
+      final htmlVideo =
+          await resolver.resolve('https://site.example.com/html5-video');
+      expect(htmlVideo.isSupported, isTrue);
+      expect(
+        htmlVideo.items.first.streamUrl,
+        'https://site.example.com/media/neon.mp4',
+      );
+
+      final rss = await resolver.resolve('https://site.example.com/podcast-rss');
+      expect(rss.isSupported, isTrue);
+      expect(rss.type, ResolvedLinkType.playlist);
+      expect(rss.items.length, 2);
+
+      final hls = await resolver.resolve('https://site.example.com/inline-hls');
+      expect(hls.isSupported, isTrue);
+      expect(
+        hls.items.first.streamUrl,
+        'https://cdn.example.com/live/master.m3u8?token=abc',
+      );
+
+      final directVideo =
+          await resolver.resolve('https://site.example.com/direct-video');
+      expect(directVideo.isSupported, isTrue);
+      expect(directVideo.source, LinkSource.direct);
+    });
+  });
+
+  group('PlayerService & DownloadService', () {
+    test('PlayerService increments playCount only past 30% listen threshold',
+        () async {
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      final song = Song(
+        id: 'track-1',
+        filePath: '/tmp/nonexistent.mp3',
+        title: 'Midnight Vinyl',
+        artist: 'Ox Band',
+        duration: const Duration(seconds: 100),
+        addedAt: DateTime.now(),
+      );
+      await db.songDao.upsertSong(song);
+
+      final playerService = PlayerService(
+        songDao: db.songDao,
+        profileDao: db.profileDao,
+        enablePlatformPlugins: false,
+      );
+      addTearDown(playerService.dispose);
+
+      // 25% should NOT increment playCount.
+      await playerService.simulateListenForTest(
+        song,
+        listened: const Duration(seconds: 25),
+      );
+      var fetched = await db.songDao.getSongById('track-1');
+      expect(fetched!.playCount, 0);
+
+      // 35% (>30%) SHOULD increment playCount.
+      await playerService.simulateListenForTest(
+        song,
+        listened: const Duration(seconds: 35),
+      );
+      fetched = await db.songDao.getSongById('track-1');
+      expect(fetched!.playCount, 1);
+
+      // Toggle repeat & shuffle state.
+      expect(playerService.repeatMode, OxRepeatMode.off);
+      playerService.cycleRepeatMode();
+      expect(playerService.repeatMode, OxRepeatMode.all);
+      playerService.cycleRepeatMode();
+      expect(playerService.repeatMode, OxRepeatMode.one);
+      playerService.cycleRepeatMode();
+      expect(playerService.repeatMode, OxRepeatMode.off);
+    });
+
+    test('DownloadService downloads direct audio, inserts Song, and creates Playlist',
+        () async {
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_dl_test_');
+      final docsDir = Directory('${tempRoot.path}/docs')..createSync();
+      final tmpDir = Directory('${tempRoot.path}/tmp')..createSync();
+
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+
+      final fakeAudioBytes = Uint8List.fromList(utf8.encode('FAKE_MP3_BYTES'));
+      final dio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          return ResponseBody.fromBytes(
+            fakeAudioBytes,
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['audio/mpeg'],
+              Headers.contentLengthHeader: ['${fakeAudioBytes.length}'],
+            },
+          );
+        });
+
+      final resolver = LinkResolver(dio: dio);
+      final dlService = DownloadService(
+        downloadDao: db.downloadDao,
+        songDao: db.songDao,
+        playlistDao: db.playlistDao,
+        linkResolver: resolver,
+        dio: dio,
+        documentsDirProvider: () async => docsDir,
+        tempDirProvider: () async => tmpDir,
+      );
+
+      final taskIds = await dlService.enqueueTracks(
+        [
+          const ResolvedTrackMeta(
+            id: 'meta-1',
+            sourceUrl: 'https://example.com/track.mp3',
+            streamUrl: 'https://example.com/track.mp3',
+            title: 'Starlight',
+            artist: 'Synth Wave',
+            source: LinkSource.direct,
+            duration: Duration(seconds: 185),
+          ),
+        ],
+        autoCreatePlaylistName: 'Synth Drops',
+      );
+      expect(taskIds.length, 1);
+
+      // Wait briefly for async download queue completion.
+      DownloadTask? completedTask;
+      for (var i = 0; i < 40; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        final t = await db.downloadDao.getTask(taskIds.first);
+        if (t?.status == TaskStatus.completed) {
+          completedTask = t;
+          break;
+        }
+      }
+
+      expect(completedTask, isNotNull);
+      expect(completedTask!.songId, isNotNull);
+
+      final songs = await db.songDao.watchAllSongs().first;
+      expect(songs.length, 1);
+      expect(songs.first.title, 'Starlight');
+      expect(File(songs.first.filePath).existsSync(), isTrue);
+
+      final playlists = await db.playlistDao.watchAllPlaylists().first;
+      expect(playlists.length, 1);
+      expect(playlists.first.name, 'Synth Drops');
+      expect(playlists.first.songIds, [songs.first.id]);
+    });
+
+    test(
+        'DownloadService extracts video/HLS to .m4a via FFmpeg, probes duration, and rejects HTML responses',
+        () async {
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_dl_conv_test_');
+      final docsDir = Directory('${tempRoot.path}/docs')..createSync();
+      final tmpDir = Directory('${tempRoot.path}/tmp')..createSync();
+
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+
+      final dio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          if (options.uri.path.endsWith('/clip.mp4')) {
+            return ResponseBody.fromBytes(
+              utf8.encode('FAKE_MP4_VIDEO'),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['video/mp4'],
+              },
+            );
+          }
+          if (options.uri.path.endsWith('/login-wall')) {
+            return ResponseBody.fromString(
+              '<html><body>Sign in</body></html>',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+              },
+            );
+          }
+          return ResponseBody.fromString('', 404);
+        });
+
+      final transcodedInputs = <String>[];
+      final resolver = LinkResolver(dio: dio);
+      final dlService = DownloadService(
+        downloadDao: db.downloadDao,
+        songDao: db.songDao,
+        playlistDao: db.playlistDao,
+        linkResolver: resolver,
+        dio: dio,
+        ffmpegTranscode: (inputPath, outputPath) async {
+          transcodedInputs.add(inputPath);
+          await File(outputPath).writeAsBytes(utf8.encode('CONVERTED_M4A'));
+          return const FfmpegResult(success: true);
+        },
+        probeDuration: (_) async => const Duration(seconds: 215),
+        documentsDirProvider: () async => docsDir,
+        tempDirProvider: () async => tmpDir,
+      );
+
+      final ids = await dlService.enqueueTracks(const [
+        ResolvedTrackMeta(
+          id: 'vid-1',
+          sourceUrl: 'https://example.com/watch',
+          streamUrl: 'https://example.com/clip.mp4',
+          title: 'Video Audio',
+          artist: 'Visual Artist',
+          source: LinkSource.generic,
+          duration: null,
+        ),
+        ResolvedTrackMeta(
+          id: 'hls-1',
+          sourceUrl: 'https://example.com/live.m3u8',
+          streamUrl: 'https://example.com/live.m3u8',
+          title: 'Live Mix',
+          artist: 'DJ Ox',
+          source: LinkSource.direct,
+          duration: null,
+        ),
+        ResolvedTrackMeta(
+          id: 'html-1',
+          sourceUrl: 'https://example.com/login-wall',
+          streamUrl: 'https://example.com/login-wall',
+          title: 'Blocked',
+          artist: 'Host',
+          source: LinkSource.direct,
+        ),
+      ]);
+
+      for (var i = 0; i < 60; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        final t0 = await db.downloadDao.getTask(ids[0]);
+        final t1 = await db.downloadDao.getTask(ids[1]);
+        final t2 = await db.downloadDao.getTask(ids[2]);
+        if (t0?.status.isHistory == true &&
+            t1?.status.isHistory == true &&
+            t2?.status.isHistory == true) {
+          break;
+        }
+      }
+
+      final tVideo = await db.downloadDao.getTask(ids[0]);
+      final tHls = await db.downloadDao.getTask(ids[1]);
+      final tHtml = await db.downloadDao.getTask(ids[2]);
+
+      expect(tVideo?.status, TaskStatus.completed);
+      expect(tHls?.status, TaskStatus.completed);
+      expect(tHtml?.status, TaskStatus.failed);
+      expect(tHtml?.errorMessage, contains('HTML webpage'));
+      expect(transcodedInputs.any((p) => p == 'https://example.com/live.m3u8'), isTrue);
+
+      final songs = await db.songDao.watchAllSongs().first;
+      expect(songs.length, 2);
+      expect(songs.every((s) => s.filePath.endsWith('.m4a')), isTrue);
+      expect(songs.every((s) => s.duration == const Duration(seconds: 215)), isTrue);
+    });
+  });
+
+  test('parseArtistAndTitle handles separator and fallbacks', () {
+    expect(
+      parseArtistAndTitle('Daft Punk - Instant Crush', 'Channel'),
+      (artist: 'Daft Punk', title: 'Instant Crush'),
+    );
+    expect(
+      parseArtistAndTitle('Single Title', 'Channel Name'),
+      (artist: 'Channel Name', title: 'Single Title'),
+    );
+  });
+}
