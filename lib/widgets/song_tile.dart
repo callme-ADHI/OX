@@ -4,7 +4,8 @@ import '../core/theme/ox_theme.dart';
 import '../data/models/song.dart';
 import 'artwork_view.dart';
 
-/// Standard Ox track row: 48x48 artwork, title, artist, trailing duration or action.
+/// Standard Ox track row: 48x48 artwork, title, artist, trailing duration or action,
+/// with optional multi-select mode checkbox and highlight state.
 class SongTile extends StatelessWidget {
   const SongTile({
     super.key,
@@ -14,6 +15,8 @@ class SongTile extends StatelessWidget {
     this.trailing,
     this.isActive = false,
     this.showDuration = true,
+    this.selectable = false,
+    this.selected = false,
   });
 
   final Song song;
@@ -22,6 +25,8 @@ class SongTile extends StatelessWidget {
   final Widget? trailing;
   final bool isActive;
   final bool showDuration;
+  final bool selectable;
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
@@ -30,10 +35,37 @@ class SongTile extends StatelessWidget {
       onLongPress: onLongPress,
       splashColor: OxColors.surfaceElevated,
       highlightColor: Colors.transparent,
-      child: Padding(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        color: (selectable && selected)
+            ? OxColors.accent.withValues(alpha: 0.11)
+            : Colors.transparent,
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 9),
         child: Row(
           children: [
+            if (selectable) ...[
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                width: 22,
+                height: 22,
+                decoration: BoxDecoration(
+                  color: selected ? OxColors.accent : Colors.transparent,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: selected ? OxColors.accent : OxColors.textSecondary,
+                    width: 1.6,
+                  ),
+                ),
+                child: selected
+                    ? const Icon(
+                        Icons.check_rounded,
+                        size: 14,
+                        color: OxColors.textPrimary,
+                      )
+                    : null,
+              ),
+              const SizedBox(width: 14),
+            ],
             ArtworkView(
               artworkPath: song.artworkPath,
               size: 48,

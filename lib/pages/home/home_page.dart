@@ -6,6 +6,8 @@ import '../../core/providers/providers.dart';
 import '../../core/theme/ox_theme.dart';
 import '../../data/models/song.dart';
 import '../../widgets/artwork_view.dart';
+import '../../widgets/playlist_picker_sheet.dart';
+import '../../widgets/queue_sheet.dart';
 
 class HomePage extends ConsumerWidget {
   const HomePage({
@@ -20,6 +22,7 @@ class HomePage extends ConsumerWidget {
     final playback = ref.watch(playbackProvider);
     final freqSongsAsync = ref.watch(frequentlyPlayedProvider);
     final freqSongs = freqSongsAsync.value ?? const <Song>[];
+    final allSongs = ref.watch(allSongsProvider).value ?? const <Song>[];
     final currentSong = playback.currentSong;
 
     return SafeArea(
@@ -34,14 +37,64 @@ class HomePage extends ConsumerWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Ox',
-              style: TextStyle(
-                color: OxColors.textPrimary,
-                fontSize: 34,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -1.2,
-              ),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Ox',
+                    style: TextStyle(
+                      color: OxColors.textPrimary,
+                      fontSize: 34,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -1.2,
+                    ),
+                  ),
+                ),
+                if (allSongs.isNotEmpty)
+                  IconButton(
+                    key: const ValueKey('home_shuffle_library_btn'),
+                    tooltip: 'Shuffle Library',
+                    onPressed: () async {
+                      await ref
+                          .read(playerServiceProvider)
+                          .playSongList(allSongs, shuffle: true);
+                      onOpenPlay();
+                    },
+                    icon: const Icon(
+                      Icons.shuffle_rounded,
+                      color: OxColors.accent,
+                      size: 22,
+                    ),
+                  ),
+                IconButton(
+                  key: const ValueKey('home_queue_btn'),
+                  tooltip: 'Queue',
+                  onPressed: () => showQueueSheet(context, ref),
+                  icon: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      const Icon(
+                        Icons.queue_music_rounded,
+                        color: OxColors.textSecondary,
+                        size: 23,
+                      ),
+                      if (playback.userQueuedCount > 0)
+                        Positioned(
+                          right: -3,
+                          top: -2,
+                          child: Container(
+                            width: 7,
+                            height: 7,
+                            decoration: const BoxDecoration(
+                              color: OxColors.accent,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: 24),
 
@@ -94,6 +147,7 @@ class HomePage extends ConsumerWidget {
                             );
                         onOpenPlay();
                       },
+                      onLongPress: () => _showQuickSongSheet(context, ref, song),
                       child: SizedBox(
                         width: 138,
                         child: Column(
@@ -125,6 +179,77 @@ class HomePage extends ConsumerWidget {
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickSongSheet(
+    BuildContext context,
+    WidgetRef ref,
+    Song song,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.only(top: 12, bottom: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: OxColors.border,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(height: 12),
+              ListTile(
+                leading: const Icon(
+                  Icons.queue_play_next_rounded,
+                  color: OxColors.textPrimary,
+                ),
+                title: const Text(
+                  'Play Next',
+                  style: TextStyle(color: OxColors.textPrimary),
+                ),
+                onTap: () async {
+                  Navigator.of(ctx).pop();
+                  await ref.read(playerServiceProvider).enqueueNext([song]);
+                },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.add_to_queue_rounded,
+                  color: OxColors.textPrimary,
+                ),
+                title: const Text(
+                  'Add to Queue',
+                  style: TextStyle(color: OxColors.textPrimary),
+                ),
+                onTap: () async {
+                  Navigator.of(ctx).pop();
+                  await ref.read(playerServiceProvider).enqueueLast([song]);
+                },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.playlist_add_rounded,
+                  color: OxColors.textPrimary,
+                ),
+                title: const Text(
+                  'Add to Playlist',
+                  style: TextStyle(color: OxColors.textPrimary),
+                ),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  showAddToPlaylistSheet(context, ref, song);
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );

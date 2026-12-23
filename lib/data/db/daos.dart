@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:drift/drift.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../models/app_profile.dart';
@@ -113,12 +116,54 @@ class SongDao extends DatabaseAccessor<OxDatabase> with _$SongDaoMixin {
     );
   }
 
-  Future<void> deleteSong(String id) async {
+  Future<Song?> updateSongMetadata(
+    String songId, {
+    required String title,
+    required String artist,
+    String? album,
+  }) async {
+    final cleanTitle = title.trim();
+    final cleanArtist = artist.trim();
+    final cleanAlbum = album?.trim();
+    if (cleanTitle.isEmpty) return getSongById(songId);
+
+    await (update(songs)..where((t) => t.id.equals(songId))).write(
+      SongsCompanion(
+        title: Value(cleanTitle),
+        artist: Value(cleanArtist.isEmpty ? 'Unknown Artist' : cleanArtist),
+        album: Value(cleanAlbum == null || cleanAlbum.isEmpty ? null : cleanAlbum),
+      ),
+    );
+    return getSongById(songId);
+  }
+
+  Future<void> deleteSong(
+    String id, {
+    bool deleteManagedFile = false,
+  }) async {
+    await deleteSongs([id], deleteManagedFiles: deleteManagedFile);
+  }
+
+  Future<void> deleteSongs(
+    List<String> ids, {
+    bool deleteManagedFiles = false,
+  }) async {
+    final uniqueIds = ids.where((id) => id.isNotEmpty).toSet().toList();
+    if (uniqueIds.isEmpty) return;
+
+    List<SongRow> doomedRows = const [];
+    if (deleteManagedFiles) {
+      doomedRows =
+          await (select(songs)..where((t) => t.id.isIn(uniqueIds))).get();
+    }
+
     await transaction(() async {
-      await (delete(songs)..where((t) => t.id.equals(id))).go();
-      await (delete(playlistTracks)..where((t) => t.songId.equals(id))).go();
-      await (delete(playHistories)..where((t) => t.songId.equals(id))).go();
-      await (update(appSettings)..where((t) => t.lastPlayedSongId.equals(id)))
+      await (delete(songs)..where((t) => t.id.isIn(uniqueIds))).go();
+      await (delete(playlistTracks)..where((t) => t.songId.isIn(uniqueIds)))
+          .go();
+      await (delete(playHistories)..where((t) => t.songId.isIn(uniqueIds))).go();
+      await (update(appSettings)
+            ..where((t) => t.lastPlayedSongId.isIn(uniqueIds)))
           .write(
         const AppSettingsCompanion(
           lastPlayedSongId: Value(null),
@@ -126,6 +171,34 @@ class SongDao extends DatabaseAccessor<OxDatabase> with _$SongDaoMixin {
         ),
       );
     });
+
+    if (deleteManagedFiles) {
+      for (final row in doomedRows) {
+        final audioPath = row.filePath;
+        if (audioPath.isNotEmpty &&
+            p.split(audioPath).contains('ox_audio')) {
+          try {
+            final f = File(audioPath);
+            if (await f.exists()) {
+              await f.delete();
+            }
+          } catch (_) {
+            // Best-effort cleanup of app-owned audio file.
+          }
+        }
+        final artPath = row.artworkPath;
+        if (artPath != null &&
+            artPath.isNotEmpty &&
+            p.split(artPath).contains('ox_artwork')) {
+          try {
+            final f = File(artPath);
+            if (await f.exists()) {
+              await f.delete();
+            }
+          } catch (_) {}
+        }
+      }
+    }
   }
 
   Future<void> recordPlay(String songId, double listenedFraction) async {
@@ -207,6 +280,14 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
   }) async {
     final id = _uuid.v4();
     final now = DateTime.now();
+    final uniqueSongIds = <String>[];
+    final seen = <String>{};
+    for (final sid in initialSongIds) {
+      if (sid.isNotEmpty && seen.add(sid)) {
+        uniqueSongIds.add(sid);
+      }
+    }
+
     await transaction(() async {
       await into(playlists).insert(
         PlaylistsCompanion.insert(
@@ -215,11 +296,11 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
           createdAt: now,
         ),
       );
-      for (var i = 0; i < initialSongIds.length; i++) {
+      for (var i = 0; i < uniqueSongIds.length; i++) {
         await into(playlistTracks).insert(
           PlaylistTracksCompanion.insert(
             playlistId: id,
-            songId: initialSongIds[i],
+            songId: uniqueSongIds[i],
             position: i,
           ),
         );
@@ -228,8 +309,24 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
     return Playlist(
       id: id,
       name: name.trim(),
-      songIds: List<String>.from(initialSongIds),
+      songIds: uniqueSongIds,
       createdAt: now,
+    );
+  }
+
+  Future<Playlist?> duplicatePlaylist(
+    String sourcePlaylistId,
+    String newName,
+  ) async {
+    final existing = await (select(playlistTracks)
+          ..where((t) => t.playlistId.equals(sourcePlaylistId))
+          ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+        .get();
+    final cleanName = newName.trim();
+    if (cleanName.isEmpty) return null;
+    return createPlaylist(
+      cleanName,
+      initialSongIds: existing.map((e) => e.songId).toList(),
     );
   }
 
@@ -252,22 +349,38 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
   }
 
   Future<bool> addSongToPlaylist(String playlistId, String songId) async {
+    final count = await addSongsToPlaylist(playlistId, [songId]);
+    return count > 0;
+  }
+
+  /// Batch-adds [songIds] to [playlistId] in a single transaction, preserving
+  /// input order and skipping songs already present. Returns count added.
+  Future<int> addSongsToPlaylist(
+    String playlistId,
+    List<String> songIds,
+  ) async {
+    if (songIds.isEmpty) return 0;
     return transaction(() async {
       final existing = await (select(playlistTracks)
             ..where((t) => t.playlistId.equals(playlistId))
             ..orderBy([(t) => OrderingTerm.asc(t.position)]))
           .get();
-      if (existing.any((e) => e.songId == songId)) {
-        return false;
+      final present = existing.map((e) => e.songId).toSet();
+      var nextPosition = existing.length;
+      var added = 0;
+
+      for (final songId in songIds) {
+        if (songId.isEmpty || !present.add(songId)) continue;
+        await into(playlistTracks).insert(
+          PlaylistTracksCompanion.insert(
+            playlistId: playlistId,
+            songId: songId,
+            position: nextPosition++,
+          ),
+        );
+        added++;
       }
-      await into(playlistTracks).insert(
-        PlaylistTracksCompanion.insert(
-          playlistId: playlistId,
-          songId: songId,
-          position: existing.length,
-        ),
-      );
-      return true;
+      return added;
     });
   }
 
@@ -286,6 +399,77 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
           PlaylistTracksCompanion.insert(
             playlistId: playlistId,
             songId: remaining[i].songId,
+            position: i,
+          ),
+        );
+      }
+    });
+  }
+
+  /// Removes all tracks in [playlistId] matching any ID in [songIds] and
+  /// compacts track positions cleanly in one transaction.
+  Future<int> removeSongsByIds(String playlistId, Set<String> songIds) async {
+    if (songIds.isEmpty) return 0;
+    return transaction(() async {
+      final existing = await (select(playlistTracks)
+            ..where((t) => t.playlistId.equals(playlistId))
+            ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+          .get();
+      final remaining =
+          existing.where((row) => !songIds.contains(row.songId)).toList();
+      final removedCount = existing.length - remaining.length;
+      if (removedCount <= 0) return 0;
+
+      await (delete(playlistTracks)..where((t) => t.playlistId.equals(playlistId)))
+          .go();
+      for (var i = 0; i < remaining.length; i++) {
+        await into(playlistTracks).insert(
+          PlaylistTracksCompanion.insert(
+            playlistId: playlistId,
+            songId: remaining[i].songId,
+            position: i,
+          ),
+        );
+      }
+      return removedCount;
+    });
+  }
+
+  /// Persists a sorted track order for [playlistId].
+  Future<void> sortPlaylist(
+    String playlistId,
+    SongSortOption sortBy,
+    Map<String, Song> songsById,
+  ) async {
+    await transaction(() async {
+      final existing = await (select(playlistTracks)
+            ..where((t) => t.playlistId.equals(playlistId))
+            ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+          .get();
+      if (existing.length < 2) return;
+
+      final sorted = List<PlaylistTrackRow>.from(existing);
+      sorted.sort((a, b) {
+        final sa = songsById[a.songId];
+        final sb = songsById[b.songId];
+        if (sa == null && sb == null) return 0;
+        if (sa == null) return 1;
+        if (sb == null) return -1;
+        return switch (sortBy) {
+          SongSortOption.titleAsc =>
+            sa.title.toLowerCase().compareTo(sb.title.toLowerCase()),
+          SongSortOption.recentlyAdded => sb.addedAt.compareTo(sa.addedAt),
+          SongSortOption.duration => sb.duration.compareTo(sa.duration),
+        };
+      });
+
+      await (delete(playlistTracks)..where((t) => t.playlistId.equals(playlistId)))
+          .go();
+      for (var i = 0; i < sorted.length; i++) {
+        await into(playlistTracks).insert(
+          PlaylistTracksCompanion.insert(
+            playlistId: playlistId,
+            songId: sorted[i].songId,
             position: i,
           ),
         );

@@ -132,6 +132,7 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
   ImageProvider? _displayedArt;
   ImageProvider? _pendingArt;
   bool _swappedInCurrentTransition = false;
+  int _lastSkipDirection = 0;
 
   @override
   void initState() {
@@ -145,12 +146,12 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
 
     _decelController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 400),
+      duration: const Duration(milliseconds: 460),
     )..addListener(_onDecelTick);
 
     _swapController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 400),
+      duration: const Duration(milliseconds: 440),
     )..addListener(_onSwapTick);
 
     if (widget.isPlaying) {
@@ -273,11 +274,11 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
 
   void _onDecelTick() {
     if (_suppressControllerTicks || _isPanActive) return;
-    final eased = Curves.easeOut.transform(_decelController.value);
+    final eased = Curves.easeOutCubic.transform(_decelController.value);
     final deltaFraction = eased - _lastDecelValue;
     _lastDecelValue = eased;
 
-    final deltaDegrees = deltaFraction * 6.0;
+    final deltaDegrees = deltaFraction * 9.5;
     if (deltaDegrees > 0.0) {
       _applyRotationDelta(deltaDegrees);
     }
@@ -489,6 +490,7 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
   }
 
   void _triggerSkip({required bool isNext}) {
+    _lastSkipDirection = isNext ? -1 : 1;
     _pendingArt = _displayedArt;
     _fireSkipHaptic();
     _startSwapAnimation();
@@ -504,19 +506,23 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
     final platterSize = widget.size;
     final labelDiameter = platterSize * 0.45;
 
-    // 400ms track-change swap animation: 0–200ms out (1.0 -> 0.8), 200–400ms in (0.8 -> 1.0).
+    // 440ms track-change swap animation with directional vinyl slide + zoom:
+    // 0–220ms glides out (1.0 -> 0.82), 220–440ms settles in (0.82 -> 1.0).
     double swapScale = 1.0;
     double swapOpacity = 1.0;
+    double swapOffsetX = 0.0;
     if (_swapController.isAnimating) {
       final t = _swapController.value;
       if (t < 0.5) {
         final outProgress = Curves.easeInCubic.transform(t * 2.0);
-        swapScale = 1.0 - (0.2 * outProgress);
+        swapScale = 1.0 - (0.18 * outProgress);
         swapOpacity = 1.0 - outProgress;
+        swapOffsetX = _lastSkipDirection * 32.0 * outProgress;
       } else {
         final inProgress = Curves.easeOutCubic.transform((t - 0.5) * 2.0);
-        swapScale = 0.8 + (0.2 * inProgress);
+        swapScale = 0.82 + (0.18 * inProgress);
         swapOpacity = inProgress;
+        swapOffsetX = -_lastSkipDirection * 32.0 * (1.0 - inProgress);
       }
     }
 
@@ -554,11 +560,13 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
             key: _diskKey,
             width: platterSize,
             height: platterSize,
-            child: Transform.scale(
-              scale: swapScale,
-              child: Opacity(
-                opacity: swapOpacity.clamp(0.0, 1.0),
-                child: Container(
+            child: Transform.translate(
+              offset: Offset(swapOffsetX, 0),
+              child: Transform.scale(
+                scale: swapScale,
+                child: Opacity(
+                  opacity: swapOpacity.clamp(0.0, 1.0),
+                  child: Container(
                   width: platterSize,
                   height: platterSize,
                   decoration: BoxDecoration(
@@ -641,6 +649,7 @@ class _VinylDiskState extends State<VinylDisk> with TickerProviderStateMixin {
                       ),
                     ],
                   ),
+                ),
                 ),
               ),
             ),
@@ -750,6 +759,25 @@ class _VinylSurfacePainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 0.7,
     );
+
+    // Technics-inspired machined strobe dots along the outer turntable rim so
+    // constant 30s/rev motion reads with unmistakable precision.
+    const int strobeDots = 60;
+    final strobePaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.14)
+      ..style = PaintingStyle.fill;
+    final strobeR = radius * 0.968;
+    for (var i = 0; i < strobeDots; i++) {
+      final theta = (i / strobeDots) * math.pi * 2.0;
+      canvas.drawCircle(
+        Offset(
+          center.dx + strobeR * math.cos(theta),
+          center.dy + strobeR * math.sin(theta),
+        ),
+        i % 5 == 0 ? 1.05 : 0.65,
+        strobePaint,
+      );
+    }
 
     // Subtle rotational vinyl grain glints so 12°/s platter rotation stays visible.
     final glintPaint = Paint()..style = PaintingStyle.fill;
@@ -961,16 +989,26 @@ class _StationaryLightSheenPainter extends CustomPainter {
 
     canvas.restore();
 
-    // Subtle top-left rim bevel highlight on vinyl LP edge.
+    // Subtle top-left rim bevel highlight on vinyl LP edge + warm lower rim glint.
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: radius - 1.0),
       -math.pi * 0.88,
       math.pi * 0.62,
       false,
       Paint()
-        ..color = Colors.white.withValues(alpha: 0.14)
+        ..color = Colors.white.withValues(alpha: 0.18)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.1,
+        ..strokeWidth = 1.2,
+    );
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius - 1.0),
+      math.pi * 0.12,
+      math.pi * 0.56,
+      false,
+      Paint()
+        ..color = OxColors.accent.withValues(alpha: 0.10)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0,
     );
   }
 

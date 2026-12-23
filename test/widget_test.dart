@@ -16,6 +16,7 @@ import 'package:ox/data/services/player_service.dart';
 import 'package:ox/main.dart';
 import 'package:ox/pages/download/download_page.dart';
 import 'package:ox/pages/play/play_page.dart';
+import 'package:ox/pages/playlists/playlist_detail_page.dart';
 import 'package:ox/widgets/mini_player.dart';
 import 'package:ox/widgets/radial_nav_overlay.dart';
 import 'package:ox/widgets/song_tile.dart';
@@ -239,16 +240,38 @@ void main() {
     await tester.tap(find.text('Aurora').first);
     await tester.pumpAndSettle();
 
-    expect(find.byType(PlayPage), findsOneWidget);
+    final playFinder = find.byType(PlayPage);
+    expect(playFinder, findsOneWidget);
     expect(find.byType(VinylDisk), findsOneWidget);
-    // PlayPage must have zero playback control buttons or scrubber slider.
-    expect(find.byType(Slider), findsNothing);
-    expect(find.byIcon(Icons.shuffle_rounded), findsNothing);
-    expect(find.byIcon(Icons.skip_previous_rounded), findsNothing);
-    expect(find.byIcon(Icons.skip_next_rounded), findsNothing);
-    expect(find.byIcon(Icons.repeat_rounded), findsNothing);
-    expect(find.byIcon(Icons.queue_music_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.playlist_add_rounded), findsOneWidget);
+    // PlayPage itself must have zero playback control buttons or scrubber slider.
+    expect(
+      find.descendant(of: playFinder, matching: find.byType(Slider)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: playFinder, matching: find.byIcon(Icons.shuffle_rounded)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: playFinder, matching: find.byIcon(Icons.skip_previous_rounded)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: playFinder, matching: find.byIcon(Icons.skip_next_rounded)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: playFinder, matching: find.byIcon(Icons.repeat_rounded)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: playFinder, matching: find.byIcon(Icons.queue_music_rounded)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: playFinder, matching: find.byIcon(Icons.playlist_add_rounded)),
+      findsOneWidget,
+    );
 
     // Tap disk toggles playback.
     final wasPlaying = container.read(playerServiceProvider).isPlaying;
@@ -586,5 +609,223 @@ void main() {
     await tester.fling(find.byType(VinylDisk), const Offset(-240, 0), 1000);
     await tester.pump(const Duration(milliseconds: 450));
     expect(haptics, isEmpty);
+  });
+
+  testWidgets(
+      'All Songs multi-select, batch add/delete, non-destructive swipe-to-queue, visible Queue reorder, and Fullscreen Pure-Disk Play',
+      (tester) async {
+    final db = OxDatabase.forTesting(NativeDatabase.memory());
+    final playerService = PlayerService(
+      songDao: db.songDao,
+      profileDao: db.profileDao,
+      enablePlatformPlugins: false,
+    );
+
+    final tracks = [
+      Song(
+        id: 't1',
+        filePath: '/tmp/amber.mp3',
+        title: 'Amber Glow',
+        artist: 'Artist 1',
+        duration: const Duration(seconds: 180),
+        addedAt: DateTime(2026, 2, 1),
+      ),
+      Song(
+        id: 't2',
+        filePath: '/tmp/breeze.mp3',
+        title: 'Breeze',
+        artist: 'Artist 2',
+        duration: const Duration(seconds: 210),
+        addedAt: DateTime(2026, 2, 2),
+      ),
+      Song(
+        id: 't3',
+        filePath: '/tmp/cascade.mp3',
+        title: 'Cascade',
+        artist: 'Artist 3',
+        duration: const Duration(seconds: 195),
+        addedAt: DateTime(2026, 2, 3),
+      ),
+    ];
+    for (final s in tracks) {
+      await db.songDao.upsertSong(s);
+    }
+    final playlist = await db.playlistDao.createPlaylist(
+      'Roadtrip',
+      initialSongIds: ['t1'],
+    );
+
+    final container = ProviderContainer(
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        playerServiceProvider.overrideWithValue(playerService),
+        audioQueryServiceProvider.overrideWithValue(
+          _FakeAudioQueryService(const []),
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const OxApp(showSplash: false),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Go to All Songs.
+    container.read(pageIndexProvider.notifier).setPage(OxConstants.pageAllSongs);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('all_songs_shuffle_btn')), findsOneWidget);
+
+    // Swipe right on Breeze to Play Next (queues it as track 0 since idle).
+    await tester.fling(
+      find.byKey(const ValueKey('all_swipe_t2')),
+      const Offset(420, 0),
+      1200,
+    );
+    await tester.pumpAndSettle();
+    expect(playerService.queue.map((s) => s.id), ['t2']);
+
+    // Swipe left on Cascade to Add to Queue -> appends after Breeze!
+    await tester.fling(
+      find.byKey(const ValueKey('all_swipe_t3')),
+      const Offset(-420, 0),
+      1200,
+    );
+    await tester.pumpAndSettle();
+    expect(playerService.queue.map((s) => s.id), ['t2', 't3']);
+
+    // Enter multi-select in All Songs, select Amber Glow + Cascade, batch-add to Roadtrip.
+    await tester.tap(find.byKey(const ValueKey('all_songs_select_toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Amber Glow'));
+    await tester.tap(find.text('Cascade'));
+    await tester.pumpAndSettle();
+    expect(find.text('2 selected'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('all_songs_bulk_add_playlist')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Roadtrip'));
+    await tester.pumpAndSettle();
+
+    final updatedPl = await db.playlistDao.watchPlaylist(playlist.id).first;
+    expect(updatedPl!.songIds, ['t1', 't3']);
+
+    // Multi-select Breeze and batch-delete it cleanly from All Songs.
+    await tester.tap(find.byKey(const ValueKey('all_songs_select_toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Breeze').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('all_songs_bulk_delete')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Delete'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(await db.songDao.getSongById('t2'), isNull);
+
+    // Go to Playlists -> open Roadtrip -> verify non-destructive swipe (does NOT remove song!).
+    container.read(pageIndexProvider.notifier).setPage(OxConstants.pagePlaylists);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Roadtrip'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PlaylistDetailPage), findsOneWidget);
+
+    await tester.fling(
+      find.byKey(ValueKey('pl_swipe_${playlist.id}_t1')),
+      const Offset(-420, 0),
+      1200,
+    );
+    await tester.pumpAndSettle();
+    final stillInPl = await db.playlistDao.watchPlaylist(playlist.id).first;
+    expect(stillInPl!.songIds, ['t1', 't3']); // Swipe did NOT delete from playlist!
+
+    // Tap Play All -> opens PlayPage -> toggle Fullscreen Pure-Disk mode!
+    await tester.tap(find.byKey(const ValueKey('playlist_play_all_btn')));
+    await tester.pumpAndSettle();
+    final playPageFinder = find.byType(PlayPage);
+    expect(playPageFinder, findsOneWidget);
+    expect(find.byKey(const ValueKey('play_fullscreen_toggle')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('play_fullscreen_toggle')));
+    await tester.pumpAndSettle();
+    // In Fullscreen Pure-Disk mode, chrome (queue & playlist icons) are gone,
+    // leaving only the rotating VinylDisk interactive in center!
+    expect(
+      find.descendant(of: playPageFinder, matching: find.byType(VinylDisk)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: playPageFinder,
+        matching: find.byIcon(Icons.queue_music_rounded),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: playPageFinder,
+        matching: find.byIcon(Icons.playlist_add_rounded),
+      ),
+      findsNothing,
+    );
+
+    // Tapping VinylDisk still toggles play/pause while fullscreen!
+    final wasPlayingFs = playerService.isPlaying;
+    await tester.tap(find.byType(VinylDisk));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(playerService.isPlaying, !wasPlayingFs);
+
+    // Tapping the pitch-black margin outside disk flashes Exit Fullscreen pill cleanly.
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('play_fullscreen_exit')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('play_fullscreen_exit')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(
+      find.descendant(
+        of: playPageFinder,
+        matching: find.byIcon(Icons.queue_music_rounded),
+      ),
+      findsOneWidget,
+    );
+
+    // Pause disk so pumpAndSettle can verify modal transitions cleanly too.
+    await tester.tap(find.byType(VinylDisk));
+    await tester.pump(const Duration(milliseconds: 500));
+
+    // Dismiss any lingering SnackBar before tapping the bottom Queue button.
+    ScaffoldMessenger.of(tester.element(playPageFinder)).clearSnackBars();
+    await tester.pumpAndSettle();
+
+    // Open visible Queue Sheet from PlayPage and verify songs are listed.
+    await tester.tap(
+      find.descendant(
+        of: playPageFinder,
+        matching: find.byIcon(Icons.queue_music_rounded),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Queue ('), findsOneWidget);
+
+    // Pop Queue sheet, PlayPage, and PlaylistDetailPage cleanly before disposal.
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
+    await tester.pumpAndSettle();
+
+    await _disposeTestTree(
+      tester,
+      container,
+      db,
+      playerService: playerService,
+    );
   });
 }

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -5,6 +6,7 @@ import '../core/constants/ox_constants.dart';
 import '../core/providers/providers.dart';
 import '../core/theme/ox_theme.dart';
 import 'artwork_view.dart';
+import 'queue_sheet.dart';
 
 /// Persistent floating mini-player positioned cleanly above the bottom radial
 /// navigation zone. Tap or swipe up opens the full Play page.
@@ -26,6 +28,7 @@ class MiniPlayer extends ConsumerWidget {
     if (mq.viewInsets.bottom > 40) return const SizedBox.shrink();
 
     final service = ref.read(playerServiceProvider);
+    final haptics = ref.watch(profileProvider).hapticsEnabled;
 
     return Positioned(
       left: 16,
@@ -36,6 +39,16 @@ class MiniPlayer extends ConsumerWidget {
         onVerticalDragEnd: (details) {
           if ((details.primaryVelocity ?? 0) < -180) {
             onOpenPlay();
+          }
+        },
+        onHorizontalDragEnd: (details) {
+          final vx = details.primaryVelocity ?? 0;
+          if (vx < -260) {
+            if (haptics) HapticFeedback.selectionClick();
+            service.next();
+          } else if (vx > 260) {
+            if (haptics) HapticFeedback.selectionClick();
+            service.previous();
           }
         },
         child: Container(
@@ -50,7 +63,7 @@ class MiniPlayer extends ConsumerWidget {
             children: [
               Expanded(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  padding: const EdgeInsets.only(left: 10, right: 6),
                   child: Row(
                     children: [
                       ArtworkView(
@@ -84,6 +97,34 @@ class MiniPlayer extends ConsumerWidget {
                                 fontSize: 12,
                               ),
                             ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        key: const ValueKey('mini_player_queue_btn'),
+                        tooltip: 'Queue',
+                        onPressed: () => showQueueSheet(context, ref),
+                        icon: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            const Icon(
+                              Icons.queue_music_rounded,
+                              color: OxColors.textSecondary,
+                              size: 22,
+                            ),
+                            if (playback.userQueuedCount > 0)
+                              Positioned(
+                                right: -3,
+                                top: -3,
+                                child: Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: const BoxDecoration(
+                                    color: OxColors.accent,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                              ),
                           ],
                         ),
                       ),

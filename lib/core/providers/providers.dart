@@ -105,6 +105,20 @@ final songSearchQueryProvider =
   SongSearchQueryNotifier.new,
 );
 
+class AllSongsMultiSelectActiveNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void setActive(bool value) {
+    state = value;
+  }
+}
+
+final allSongsMultiSelectActiveProvider =
+    NotifierProvider<AllSongsMultiSelectActiveNotifier, bool>(
+  AllSongsMultiSelectActiveNotifier.new,
+);
+
 // ---------------------------------------------------------------------------
 // Profile & Settings
 // ---------------------------------------------------------------------------

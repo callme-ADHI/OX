@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'core/constants/ox_constants.dart';
 import 'core/providers/providers.dart';
 import 'core/theme/ox_theme.dart';
 import 'pages/all_mp3/all_mp3_page.dart';
@@ -115,6 +116,10 @@ class _OxRootShellState extends ConsumerState<OxRootShell>
   @override
   Widget build(BuildContext context) {
     final pageIndex = ref.watch(pageIndexProvider);
+    final allSongsMultiSelectActive =
+        ref.watch(allSongsMultiSelectActiveProvider);
+    final hideMiniForSelection =
+        pageIndex == OxConstants.pageAllSongs && allSongsMultiSelectActive;
     // Keep PlayerService alive from root build.
     ref.watch(playerServiceProvider);
 
@@ -140,7 +145,8 @@ class _OxRootShellState extends ConsumerState<OxRootShell>
                 const SettingsPage(),
               ],
             ),
-            if (!_playRouteOpen) MiniPlayer(onOpenPlay: _openPlayPage),
+            if (!_playRouteOpen && !hideMiniForSelection)
+              MiniPlayer(onOpenPlay: _openPlayPage),
             const RadialNavOverlay(),
             Positioned.fill(
               child: IgnorePointer(

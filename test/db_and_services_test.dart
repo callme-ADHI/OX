@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -1701,6 +1702,157 @@ void main() {
       expect(player.queue.map((s) => s.id), ['q2']);
       expect(player.currentSong?.id, 'q2');
       player.dispose();
+    });
+
+    test(
+        'batch playlist add/remove/sort/duplicate, batch song delete, & priority queue shuffle/reorder algorithm',
+        () async {
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_algo_');
+      final managedDir = Directory('${tempRoot.path}/ox_audio')..createSync();
+      final managedFile = File('${managedDir.path}/owned.mp3')
+        ..writeAsStringSync('audio');
+      final externalFile = File('${tempRoot.path}/external.mp3')
+        ..writeAsStringSync('ext');
+
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+      });
+
+      Song makeSong(String id, String title, Duration dur, {String? filePath}) {
+        return Song(
+          id: id,
+          filePath: filePath ?? '${tempRoot.path}/$id.mp3',
+          title: title,
+          artist: 'Artist $id',
+          duration: dur,
+          addedAt: DateTime(2026, 3, int.parse(id.replaceAll(RegExp(r'\D'), ''))),
+        );
+      }
+
+      final songs = [
+        makeSong('1', 'Delta', const Duration(minutes: 4)),
+        makeSong('2', 'Alpha', const Duration(minutes: 2), filePath: managedFile.path),
+        makeSong('3', 'Charlie', const Duration(minutes: 5), filePath: externalFile.path),
+        makeSong('4', 'Bravo', const Duration(minutes: 3)),
+        makeSong('5', 'Echo', const Duration(minutes: 1)),
+      ];
+      for (final s in songs) {
+        await db.songDao.upsertSong(s);
+      }
+
+      // Batch playlist operations.
+      final pl = await db.playlistDao.createPlaylist('Mix', initialSongIds: ['1', '1']);
+      expect(pl.songIds, ['1']); // Deduplicated on creation.
+
+      final addedCount = await db.playlistDao.addSongsToPlaylist(
+        pl.id,
+        ['1', '2', '3', '4', '3'],
+      );
+      expect(addedCount, 3);
+
+      var loadedPl = await db.playlistDao.watchPlaylist(pl.id).first;
+      expect(loadedPl!.songIds, ['1', '2', '3', '4']);
+
+      await db.playlistDao.sortPlaylist(
+        pl.id,
+        SongSortOption.titleAsc,
+        {for (final s in songs) s.id: s},
+      );
+      loadedPl = await db.playlistDao.watchPlaylist(pl.id).first;
+      expect(loadedPl!.songIds, ['2', '4', '3', '1']); // Alpha, Bravo, Charlie, Delta
+
+      final dupPl = await db.playlistDao.duplicatePlaylist(pl.id, 'Mix Copy');
+      expect(dupPl!.songIds, ['2', '4', '3', '1']);
+
+      final removed = await db.playlistDao.removeSongsByIds(pl.id, {'2', '3'});
+      expect(removed, 2);
+      loadedPl = await db.playlistDao.watchPlaylist(pl.id).first;
+      expect(loadedPl!.songIds, ['4', '1']);
+
+      // Edit metadata.
+      final renamed = await db.songDao.updateSongMetadata(
+        '1',
+        title: 'Delta Remix',
+        artist: 'New Artist',
+      );
+      expect(renamed?.title, 'Delta Remix');
+
+      // Priority Queue + Fisher-Yates Random Start Shuffle + Drag Reorder + Sleep.
+      final player = PlayerService(
+        songDao: db.songDao,
+        profileDao: db.profileDao,
+        enablePlatformPlugins: false,
+        random: math.Random(42),
+      );
+      addTearDown(player.dispose);
+
+      // Shuffle play without initialIndex picks a random song rather than forcing index 0.
+      final startIds = <String>{};
+      for (var i = 0; i < 6; i++) {
+        await player.playSongList(songs, shuffle: true);
+        startIds.add(player.currentSong!.id);
+      }
+      expect(startIds.length, greaterThan(1));
+
+      // Non-shuffled start at song '1' -> queue = [1*, 2, 3, 4, 5].
+      await player.playSongList(songs, initialIndex: 0);
+      expect(player.queue.map((s) => s.id).toList(), ['1', '2', '3', '4', '5']);
+
+      // Swipe Right ("Play Next") inserts right after active song;
+      // Swipe Left ("Add to Queue") appends to end of priority block BEFORE context.
+      await player.enqueueNext([songs[4]]); // song 5 -> [1*, 5(q), 2, 3, 4, 5]
+      await player.enqueueLast([songs[3]]); // song 4 -> [1*, 5(q), 4(q), 2, 3, 4, 5]
+      expect(
+        player.queueEntries.map((e) => '${e.song.id}:${e.isUserQueued ? 'q' : 'c'}').toList(),
+        ['1:c', '5:q', '4:q', '2:c', '3:c', '4:c', '5:c'],
+      );
+
+      // Toggle Shuffle ON: priority songs [5(q), 4(q)] STAY right after current!
+      player.toggleShuffle();
+      expect(player.shuffleEnabled, isTrue);
+      expect(player.queueEntries[0].song.id, '1');
+      expect(player.queueEntries[1].song.id, '5');
+      expect(player.queueEntries[1].isUserQueued, isTrue);
+      expect(player.queueEntries[2].song.id, '4');
+      expect(player.queueEntries[2].isUserQueued, isTrue);
+      expect(player.queueEntries.length, 7);
+
+      // Drag-and-drop reorder swaps item 2 before item 1 cleanly while keeping index 0 active.
+      player.reorderQueue(2, 1, adjustNewIndex: false);
+      expect(player.queueEntries[0].song.id, '1');
+      expect(player.queueEntries[1].song.id, '4');
+      expect(player.queueEntries[2].song.id, '5');
+
+      // Drag item from after active to index 0 shifts currentIndex automatically.
+      player.reorderQueue(1, 0, adjustNewIndex: false);
+      expect(player.currentIndex, 1);
+      expect(player.currentSong?.id, '1');
+
+      // Toggle Shuffle OFF restores _originalQueue order while STILL keeping user-queued tracks.
+      player.toggleShuffle();
+      expect(player.shuffleEnabled, isFalse);
+
+      // Clear upcoming removes everything after currentIndex.
+      player.clearUpcomingQueue();
+      expect(player.queue.length, 1);
+
+      // Sleep after current track pauses smoothly on track completion.
+      await player.playSongList(songs.sublist(0, 2), initialIndex: 0);
+      await player.play();
+      expect(player.isPlaying, isTrue);
+      player.setSleepTimer(null, afterCurrentTrack: true);
+      await player.next(fromCompletion: true);
+      expect(player.isPlaying, isFalse);
+      expect(player.snapshot.sleepAfterCurrentTrack, isFalse);
+
+      // Batch delete with deleteManagedFiles removes ox_audio file cleanly
+      // while leaving non-managed externalFile untouched.
+      await db.songDao.deleteSongs(['2', '3'], deleteManagedFiles: true);
+      await player.removeSongsFromQueue({'2', '3'});
+      expect(await managedFile.exists(), isFalse);
+      expect(await externalFile.exists(), isTrue);
     });
   });
 

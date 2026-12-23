@@ -1,11 +1,12 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/constants/ox_constants.dart';
 import '../../core/providers/providers.dart';
 import '../../core/theme/ox_theme.dart';
 import '../../data/models/song.dart';
 import '../../data/services/audio_query_service.dart';
+import '../../widgets/queueable_song_tile.dart';
 import '../../widgets/song_tile.dart';
 
 class AllMp3Page extends ConsumerStatefulWidget {
@@ -22,6 +23,7 @@ class AllMp3Page extends ConsumerStatefulWidget {
 
 class _AllMp3PageState extends ConsumerState<AllMp3Page> {
   final Set<int> _importingIds = <int>{};
+  bool _importingAll = false;
 
   Future<void> _addToLibrary(DeviceAudioSong item) async {
     if (_importingIds.contains(item.deviceId)) return;
@@ -43,6 +45,42 @@ class _AllMp3PageState extends ConsumerState<AllMp3Page> {
     }
   }
 
+  Future<void> _importAllUnadded(List<DeviceAudioSong> unadded) async {
+    if (_importingAll || unadded.isEmpty) return;
+    setState(() => _importingAll = true);
+    var added = 0;
+    try {
+      final service = ref.read(audioQueryServiceProvider);
+      final dao = ref.read(songDaoProvider);
+      for (final item in unadded) {
+        if (!mounted) break;
+        if (_importingIds.contains(item.deviceId)) continue;
+        setState(() => _importingIds.add(item.deviceId));
+        try {
+          await service.importDeviceSong(item, dao);
+          added++;
+        } finally {
+          if (mounted) {
+            setState(() => _importingIds.remove(item.deviceId));
+          }
+        }
+      }
+      if (mounted && added > 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Added $added ${added == 1 ? 'track' : 'tracks'} to All Songs',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _importingAll = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final deviceSongsAsync = ref.watch(deviceSongsProvider);
@@ -54,6 +92,15 @@ class _AllMp3PageState extends ConsumerState<AllMp3Page> {
         .whereType<int>()
         .toSet();
     final addedPaths = librarySongs.map((s) => s.filePath).toSet();
+
+    final deviceList = deviceSongsAsync.value ?? const <DeviceAudioSong>[];
+    final unaddedItems = deviceList
+        .where(
+          (item) =>
+              !addedDeviceIds.contains(item.deviceId) &&
+              !addedPaths.contains(item.song.filePath),
+        )
+        .toList();
 
     return SafeArea(
       bottom: false,
@@ -88,6 +135,28 @@ class _AllMp3PageState extends ConsumerState<AllMp3Page> {
                     ],
                   ),
                 ),
+                if (unaddedItems.isNotEmpty)
+                  TextButton.icon(
+                    key: const ValueKey('all_mp3_import_all_btn'),
+                    onPressed: _importingAll
+                        ? null
+                        : () => _importAllUnadded(unaddedItems),
+                    icon: const Icon(
+                      Icons.playlist_add_check_rounded,
+                      color: OxColors.accent,
+                      size: 18,
+                    ),
+                    label: Text(
+                      _importingAll
+                          ? 'Adding…'
+                          : 'Add All (${unaddedItems.length})',
+                      style: const TextStyle(
+                        color: OxColors.accent,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
                 IconButton(
                   tooltip: 'Rescan device',
                   onPressed: () {
@@ -190,45 +259,49 @@ class _AllMp3PageState extends ConsumerState<AllMp3Page> {
                       final isActive =
                           activeSong?.filePath == item.song.filePath;
 
-                      return SongTile(
+                      return QueueableSongTile(
+                        swipeKey: ValueKey('mp3_swipe_${item.deviceId}'),
                         song: item.song,
-                        isActive: isActive,
-                        onTap: () async {
-                          await ref
-                              .read(playerServiceProvider)
-                              .playSingleSong(item.song);
-                          widget.onOpenPlay();
-                        },
-                        trailing: isImporting
-                            ? const SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: OxColors.accent,
-                                ),
-                              )
-                            : isAdded
-                                ? const Padding(
-                                    padding: EdgeInsets.all(6),
-                                    child: Icon(
-                                      Icons.check_circle_rounded,
-                                      color: OxColors.accent,
-                                      size: 24,
-                                    ),
-                                  )
-                                : IconButton(
-                                    key: ValueKey(
-                                      'all_mp3_add_${item.deviceId}',
-                                    ),
-                                    tooltip: 'Add to All Songs',
-                                    onPressed: () => _addToLibrary(item),
-                                    icon: const Icon(
-                                      Icons.add_circle_outline_rounded,
-                                      color: OxColors.accent,
-                                      size: 24,
-                                    ),
+                        child: SongTile(
+                          song: item.song,
+                          isActive: isActive,
+                          onTap: () async {
+                            await ref
+                                .read(playerServiceProvider)
+                                .playSingleSong(item.song);
+                            widget.onOpenPlay();
+                          },
+                          trailing: isImporting
+                              ? const SizedBox(
+                                  width: 22,
+                                  height: 22,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: OxColors.accent,
                                   ),
+                                )
+                              : isAdded
+                                  ? const Padding(
+                                      padding: EdgeInsets.all(6),
+                                      child: Icon(
+                                        Icons.check_circle_rounded,
+                                        color: OxColors.accent,
+                                        size: 24,
+                                      ),
+                                    )
+                                  : IconButton(
+                                      key: ValueKey(
+                                        'all_mp3_add_${item.deviceId}',
+                                      ),
+                                      tooltip: 'Add to All Songs',
+                                      onPressed: () => _addToLibrary(item),
+                                      icon: const Icon(
+                                        Icons.add_circle_outline_rounded,
+                                        color: OxColors.accent,
+                                        size: 24,
+                                      ),
+                                    ),
+                        ),
                       );
                     },
                   ),
