@@ -118,43 +118,51 @@ class _OxRootShellState extends ConsumerState<OxRootShell>
     // Keep PlayerService alive from root build.
     ref.watch(playerServiceProvider);
 
-    return Scaffold(
-      backgroundColor: OxColors.background,
-      body: Stack(
-        children: [
-          IndexedStack(
-            index: pageIndex,
-            children: [
-              HomePage(onOpenPlay: _openPlayPage),
-              AllSongsPage(onOpenPlay: _openPlayPage),
-              PlaylistsPage(onOpenPlay: _openPlayPage),
-              const DownloadPage(),
-              AllMp3Page(onOpenPlay: _openPlayPage),
-              const SettingsPage(),
-            ],
-          ),
-          if (!_playRouteOpen) MiniPlayer(onOpenPlay: _openPlayPage),
-          const RadialNavOverlay(),
-          Positioned.fill(
-            child: IgnorePointer(
-              ignoring: !_splashVisible,
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 420),
-                switchOutCurve: Curves.easeOutCubic,
-                child: _splashVisible
-                    ? OxSplash(
-                        key: const ValueKey('ox_cold_splash'),
-                        onCompleted: () {
-                          if (mounted) {
-                            setState(() => _splashVisible = false);
-                          }
-                        },
-                      )
-                    : const SizedBox.shrink(key: ValueKey('ox_splash_done')),
+    return PopScope(
+      canPop: pageIndex == 0 && !_playRouteOpen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && pageIndex != 0 && !_playRouteOpen) {
+          ref.read(pageIndexProvider.notifier).setPage(0);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: OxColors.background,
+        body: Stack(
+          children: [
+            IndexedStack(
+              index: pageIndex,
+              children: [
+                HomePage(onOpenPlay: _openPlayPage),
+                AllSongsPage(onOpenPlay: _openPlayPage),
+                PlaylistsPage(onOpenPlay: _openPlayPage),
+                const DownloadPage(),
+                AllMp3Page(onOpenPlay: _openPlayPage),
+                const SettingsPage(),
+              ],
+            ),
+            if (!_playRouteOpen) MiniPlayer(onOpenPlay: _openPlayPage),
+            const RadialNavOverlay(),
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !_splashVisible,
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 420),
+                  switchOutCurve: Curves.easeOutCubic,
+                  child: _splashVisible
+                      ? OxSplash(
+                          key: const ValueKey('ox_cold_splash'),
+                          onCompleted: () {
+                            if (mounted) {
+                              setState(() => _splashVisible = false);
+                            }
+                          },
+                        )
+                      : const SizedBox.shrink(key: ValueKey('ox_splash_done')),
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

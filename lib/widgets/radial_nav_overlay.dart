@@ -36,6 +36,7 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
 
   Offset? _initialTouchPos;
   bool _timerActive = false;
+  int? _activePointer;
 
   final List<_NavTarget> _targets = const [
     _NavTarget(icon: Icons.home_outlined, label: 'HOME'),
@@ -67,17 +68,27 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
     super.dispose();
   }
 
-  void _startTimer(Offset pos) {
+  void _startTimer(int pointer, Offset pos) {
+    _activePointer = pointer;
     _initialTouchPos = pos;
     _timerActive = true;
     Future.delayed(OxConstants.radialHoldDuration, () {
       if (!mounted) return;
-      if (_timerActive && _initialTouchPos != null && !_active) {
-        final size = MediaQuery.of(context).size;
+      if (_timerActive &&
+          _activePointer == pointer &&
+          _initialTouchPos != null &&
+          !_active) {
+        final mq = MediaQuery.of(context);
+        if (mq.viewInsets.bottom > 40) {
+          _cancelTimer();
+          return;
+        }
+        final size = mq.size;
+        final bottomPad = mq.padding.bottom;
         setState(() {
           _active = true;
           ref.read(navActiveProvider.notifier).setActive(true);
-          _centerPos = Offset(size.width / 2, size.height - 40);
+          _centerPos = Offset(size.width / 2, size.height - 40 - bottomPad * 0.4);
           _selectedIndex = -1;
         });
         _ctrl.forward();
@@ -95,16 +106,23 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
   void _cancelTimer() {
     _timerActive = false;
     _initialTouchPos = null;
+    if (!_active) {
+      _activePointer = null;
+    }
   }
 
   void _handleGlobalPointerDown(PointerDownEvent event) {
-    final size = MediaQuery.of(context).size;
-    if (event.position.dy > size.height - OxConstants.radialBottomZoneHeight) {
-      _startTimer(event.position);
+    if (_active || _activePointer != null) return;
+    final mq = MediaQuery.of(context);
+    if (mq.viewInsets.bottom > 40) return;
+    final zoneHeight = OxConstants.radialBottomZoneHeight + mq.padding.bottom;
+    if (event.position.dy > mq.size.height - zoneHeight) {
+      _startTimer(event.pointer, event.position);
     }
   }
 
   void _handleGlobalPointerMove(PointerMoveEvent event) {
+    if (_activePointer != null && event.pointer != _activePointer) return;
     if (!_active) {
       if (_initialTouchPos != null) {
         if ((event.position - _initialTouchPos!).distance >
@@ -151,7 +169,8 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
     }
   }
 
-  void _finishGesture() {
+  void _finishGesture(int pointer) {
+    if (_activePointer != null && pointer != _activePointer) return;
     _cancelTimer();
     if (!_active) return;
 
@@ -168,6 +187,7 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
       if (mounted) {
         setState(() {
           _active = false;
+          _activePointer = null;
           ref.read(navActiveProvider.notifier).setActive(false);
           _selectedIndex = -1;
         });
@@ -175,14 +195,19 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
     });
   }
 
-  void _handleGlobalPointerUp(PointerUpEvent event) => _finishGesture();
+  void _handleGlobalPointerUp(PointerUpEvent event) =>
+      _finishGesture(event.pointer);
 
-  void _handleGlobalPointerCancel(PointerCancelEvent event) => _finishGesture();
+  void _handleGlobalPointerCancel(PointerCancelEvent event) =>
+      _finishGesture(event.pointer);
 
   @override
   Widget build(BuildContext context) {
     final currentPageIndex = ref.watch(pageIndexProvider);
     ref.watch(profileProvider);
+    final mq = MediaQuery.of(context);
+    final bottomPad = mq.padding.bottom;
+    final keyboardVisible = mq.viewInsets.bottom > 40;
 
     return Positioned.fill(
       child: Listener(
@@ -193,12 +218,12 @@ class _RadialNavOverlayState extends ConsumerState<RadialNavOverlay>
         behavior: HitTestBehavior.translucent,
         child: Stack(
           children: [
-            // Minimal subtle bottom-zone handle pill when idle.
-            if (!_active)
+            // Minimal subtle bottom-zone handle pill when idle (hidden under keyboard).
+            if (!_active && !keyboardVisible)
               Positioned(
                 left: 0,
                 right: 0,
-                bottom: 14,
+                bottom: math.max(12.0, bottomPad + 4.0),
                 child: IgnorePointer(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,

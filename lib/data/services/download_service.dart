@@ -78,6 +78,19 @@ class DownloadService {
         );
   }
 
+  /// Cleans up leftover active download rows from prior killed sessions so they
+  /// become one-tap retryable in History.
+  Future<int> recoverInterruptedTasks() =>
+      downloadDao.failOrphanedActiveTasks();
+
+  /// Re-queues all failed tasks in creation order.
+  Future<void> retryAllFailed() async {
+    final failed = await downloadDao.getFailedTasks();
+    for (final task in failed) {
+      await retryTask(task.id);
+    }
+  }
+
   final DownloadDao downloadDao;
   final SongDao songDao;
   final PlaylistDao playlistDao;
@@ -610,19 +623,35 @@ class DownloadService {
 
         final end =
             (offset + chunkSize - 1).clamp(offset, totalBytes - 1).toInt();
-        final response = await _dio.get<List<int>>(
-          url,
-          cancelToken: cancelToken,
-          options: Options(
-            responseType: ResponseType.bytes,
-            receiveTimeout: const Duration(seconds: 20),
-            headers: {
-              ...headers,
-              'Range': 'bytes=$offset-$end',
-            },
-            validateStatus: (s) => s == 200 || s == 206,
-          ),
-        );
+        late final Response<List<int>> response;
+        for (var attempt = 0;; attempt++) {
+          try {
+            response = await _dio.get<List<int>>(
+              url,
+              cancelToken: cancelToken,
+              options: Options(
+                responseType: ResponseType.bytes,
+                receiveTimeout: const Duration(seconds: 20),
+                headers: {
+                  ...headers,
+                  'Range': 'bytes=$offset-$end',
+                },
+                validateStatus: (s) => s == 200 || s == 206,
+              ),
+            );
+            break;
+          } on DioException catch (e) {
+            final status = e.response?.statusCode;
+            final isPermanentHttp = status == 403 || status == 404 || status == 410;
+            if (CancelToken.isCancel(e) ||
+                _cancelledTaskIds.contains(taskId) ||
+                isPermanentHttp ||
+                attempt >= 2) {
+              rethrow;
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+          }
+        }
 
         final chunk = response.data ?? const <int>[];
         if (chunk.isEmpty) break;

@@ -38,8 +38,8 @@ class AudioQueryService {
     if (kIsWeb) return false;
     try {
       if (Platform.isAndroid) {
-        if (await Permission.audio.isGranted) return true;
-        return await _audioQuery.permissionsStatus();
+        if (await _audioQuery.permissionsStatus()) return true;
+        return await Permission.audio.isGranted;
       } else if (Platform.isIOS) {
         if (await Permission.mediaLibrary.isGranted) return true;
       }
@@ -55,12 +55,10 @@ class AudioQueryService {
     if (kIsWeb) return false;
     try {
       if (Platform.isAndroid) {
-        final audioStatus = await Permission.audio.request();
-        if (audioStatus.isGranted) return true;
         if (await _audioQuery.checkAndRequest(retryRequest: true)) {
           return true;
         }
-        return await Permission.storage.request().isGranted;
+        return await Permission.audio.request().isGranted;
       } else if (Platform.isIOS) {
         final mediaStatus = await Permission.mediaLibrary.request();
         if (mediaStatus.isGranted) return true;
@@ -198,8 +196,14 @@ class AudioQueryService {
         final ext = p.extension(srcPath).isEmpty ? '.mp3' : p.extension(srcPath);
         final rawName = p.basenameWithoutExtension(srcPath);
         final parsed = parseArtistAndTitle(rawName, 'Local File');
+        final safeName = rawName
+            .replaceAll(RegExp(r'[\\/:*?"<>|#?\s]+'), '_')
+            .replaceAll(RegExp(r'^_+|_+$'), '');
         final id = _uuid.v4();
-        final destPath = p.join(audioDir.path, '${id}_$rawName$ext');
+        final destPath = p.join(
+          audioDir.path,
+          '${id}_${safeName.isEmpty ? 'track' : safeName}$ext',
+        );
         await sourceFile.copy(destPath);
 
         final song = Song(

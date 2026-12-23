@@ -1618,6 +1618,90 @@ void main() {
         ['First Song', 'Second Song'],
       );
     });
+
+    test(
+        'recovers orphaned active downloads cleanly & updates queue on library delete',
+        () async {
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_recover_');
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+      });
+
+      final now = DateTime.now();
+      await db.downloadDao.upsertTask(
+        DownloadTask(
+          id: 'orphan-1',
+          sourceUrl: 'https://example.com/1.mp3',
+          title: 'Stale Active Task',
+          status: TaskStatus.downloading,
+          progress: 0.42,
+          createdAt: now,
+        ),
+      );
+      await db.downloadDao.upsertTask(
+        DownloadTask(
+          id: 'done-1',
+          sourceUrl: 'https://example.com/done.mp3',
+          title: 'Done Task',
+          status: TaskStatus.completed,
+          progress: 1.0,
+          createdAt: now,
+        ),
+      );
+
+      final dlService = DownloadService(
+        downloadDao: db.downloadDao,
+        songDao: db.songDao,
+        playlistDao: db.playlistDao,
+        linkResolver: LinkResolver(dio: Dio()),
+        documentsDirProvider: () async => tempRoot,
+        tempDirProvider: () async => tempRoot,
+      );
+
+      final recovered = await dlService.recoverInterruptedTasks();
+      expect(recovered, 1);
+
+      final orphan = await db.downloadDao.getTask('orphan-1');
+      final done = await db.downloadDao.getTask('done-1');
+      expect(orphan?.status, TaskStatus.failed);
+      expect(done?.status, TaskStatus.completed);
+
+      // Verify removeSongFromQueue cleans deleted track from PlayerService cleanly.
+      final s1 = Song(
+        id: 'q1',
+        filePath: '${tempRoot.path}/q1.mp3',
+        title: 'Queue Track 1',
+        artist: 'Artist 1',
+        duration: Duration.zero,
+        addedAt: now,
+      );
+      final s2 = Song(
+        id: 'q2',
+        filePath: '${tempRoot.path}/q2.mp3',
+        title: 'Queue Track 2',
+        artist: 'Artist 2',
+        duration: const Duration(seconds: 120),
+        addedAt: now,
+      );
+      await db.songDao.upsertSong(s1);
+      await db.songDao.upsertSong(s2);
+      await db.songDao.updateSongDuration('q1', const Duration(seconds: 195));
+      expect((await db.songDao.getSongById('q1'))?.duration, const Duration(seconds: 195));
+
+      final player = PlayerService(
+        songDao: db.songDao,
+        profileDao: db.profileDao,
+        enablePlatformPlugins: false,
+      );
+      await player.playSongList([s1, s2], initialIndex: 0);
+      expect(player.queue.length, 2);
+      await player.removeSongFromQueue('q1');
+      expect(player.queue.map((s) => s.id), ['q2']);
+      expect(player.currentSong?.id, 'q2');
+      player.dispose();
+    });
   });
 
   test('parseArtistAndTitle handles separator and fallbacks', () {

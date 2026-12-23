@@ -22,12 +22,15 @@ class MiniPlayer extends ConsumerWidget {
     final song = playback.currentSong;
     if (song == null) return const SizedBox.shrink();
 
+    final mq = MediaQuery.of(context);
+    if (mq.viewInsets.bottom > 40) return const SizedBox.shrink();
+
     final service = ref.read(playerServiceProvider);
 
     return Positioned(
       left: 16,
       right: 16,
-      bottom: OxConstants.miniPlayerBottomOffset,
+      bottom: OxConstants.miniPlayerBottomOffset + mq.padding.bottom * 0.65,
       child: GestureDetector(
         onTap: onOpenPlay,
         onVerticalDragEnd: (details) {

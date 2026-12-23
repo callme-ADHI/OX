@@ -48,6 +48,7 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
   Widget build(BuildContext context) {
     final songs = ref.watch(sortedSongsProvider);
     final sortOption = ref.watch(songSortProvider);
+    final searchQuery = ref.watch(songSearchQueryProvider);
     final activeSong = ref.watch(playbackProvider).currentSong;
 
     return SafeArea(
@@ -128,7 +129,7 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                           color: OxColors.textSecondary,
                           size: 20,
                         ),
-                        suffixIcon: _searchController.text.isNotEmpty
+                        suffixIcon: searchQuery.isNotEmpty
                             ? IconButton(
                                 icon: const Icon(
                                   Icons.clear_rounded,
@@ -140,7 +141,6 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                                   ref
                                       .read(songSearchQueryProvider.notifier)
                                       .clear();
-                                  setState(() {});
                                 },
                               )
                             : null,
@@ -208,7 +208,7 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 32),
                       child: Text(
-                        _searchExpanded && _searchController.text.isNotEmpty
+                        _searchExpanded && searchQuery.trim().isNotEmpty
                             ? 'No matching tracks'
                             : 'No songs in your library yet.\nDownload from a link or add MP3s from device.',
                         textAlign: TextAlign.center,
@@ -306,6 +306,9 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                   onTap: () async {
                     Navigator.of(ctx).pop();
                     await ref.read(songDaoProvider).deleteSong(song.id);
+                    await ref
+                        .read(playerServiceProvider)
+                        .removeSongFromQueue(song.id);
                   },
                 ),
               ],

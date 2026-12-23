@@ -106,6 +106,13 @@ class SongDao extends DatabaseAccessor<OxDatabase> with _$SongDaoMixin {
     return song;
   }
 
+  Future<void> updateSongDuration(String songId, Duration duration) async {
+    if (duration <= Duration.zero) return;
+    await (update(songs)..where((t) => t.id.equals(songId))).write(
+      SongsCompanion(durationMs: Value(duration.inMilliseconds)),
+    );
+  }
+
   Future<void> deleteSong(String id) async {
     await transaction(() async {
       await (delete(songs)..where((t) => t.id.equals(id))).go();
@@ -458,6 +465,33 @@ class DownloadDao extends DatabaseAccessor<OxDatabase> with _$DownloadDaoMixin {
             ]),
           ))
         .go();
+  }
+
+  Future<List<DownloadTask>> getFailedTasks() async {
+    final rows = await (select(downloadTasks)
+          ..where((t) => t.status.equals(TaskStatus.failed.name))
+          ..orderBy([(t) => OrderingTerm.asc(t.createdAt)]))
+        .get();
+    return rows.map(_mapRow).toList();
+  }
+
+  /// Marks leftover `queued`/`downloading`/`converting` tasks from prior killed
+  /// app sessions as retryable failures so they never stay stuck as active.
+  Future<int> failOrphanedActiveTasks() async {
+    return (update(downloadTasks)
+          ..where(
+            (t) => t.status.isIn([
+              TaskStatus.queued.name,
+              TaskStatus.downloading.name,
+              TaskStatus.converting.name,
+            ]),
+          ))
+        .write(
+      DownloadTasksCompanion(
+        status: Value(TaskStatus.failed.name),
+        errorMessage: const Value('Interrupted before completion — tap to retry'),
+      ),
+    );
   }
 }
 

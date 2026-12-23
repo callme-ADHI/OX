@@ -240,13 +240,15 @@ final youtubeExtractorProvider = Provider<YouTubeExtractor>((ref) {
 });
 
 final downloadServiceProvider = Provider<DownloadService>((ref) {
-  return DownloadService(
+  final service = DownloadService(
     downloadDao: ref.watch(downloadDaoProvider),
     songDao: ref.watch(songDaoProvider),
     playlistDao: ref.watch(playlistDaoProvider),
     linkResolver: ref.watch(linkResolverProvider),
     youtubeExtractor: ref.watch(youtubeExtractorProvider),
   );
+  unawaited(service.recoverInterruptedTasks());
+  return service;
 });
 
 final playerServiceProvider = Provider<PlayerService>((ref) {

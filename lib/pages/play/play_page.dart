@@ -52,6 +52,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
     final displayPosition = playback.position;
     final remaining = totalDuration - displayPosition;
     final safeRemaining = remaining.isNegative ? Duration.zero : remaining;
+    final dismissOpacity = (1.0 - (_dragOffsetY / 420.0)).clamp(0.35, 1.0);
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -60,8 +61,10 @@ class _PlayPageState extends ConsumerState<PlayPage> {
         onVerticalDragEnd: _handleVerticalDragEnd,
         child: Transform.translate(
           offset: Offset(0, _dragOffsetY),
-          child: Container(
-            color: OxColors.background,
+          child: Opacity(
+            opacity: dismissOpacity,
+            child: Container(
+              color: OxColors.background,
             child: SafeArea(
               child: LayoutBuilder(
                 builder: (context, constraints) {
@@ -271,6 +274,7 @@ class _PlayPageState extends ConsumerState<PlayPage> {
               ),
             ),
           ),
+        ),
         ),
       ),
     );

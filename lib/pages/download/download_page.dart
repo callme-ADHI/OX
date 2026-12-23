@@ -218,6 +218,16 @@ class _DownloadPageState extends ConsumerState<DownloadPage> {
                   ),
                 ),
                 const Spacer(),
+                if (historyTasks.any((t) => t.status == TaskStatus.failed))
+                  TextButton(
+                    onPressed: () {
+                      ref.read(downloadServiceProvider).retryAllFailed();
+                    },
+                    child: const Text(
+                      'Retry All',
+                      style: TextStyle(color: OxColors.accent),
+                    ),
+                  ),
                 TextButton(
                   onPressed: () {
                     ref.read(downloadDaoProvider).clearHistory();

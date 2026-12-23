@@ -212,7 +212,9 @@ class PlaylistDetailPage extends ConsumerWidget {
                     ),
                   )
                 : ReorderableListView.builder(
-                    padding: const EdgeInsets.only(bottom: 40),
+                    padding: EdgeInsets.only(
+                      bottom: MediaQuery.paddingOf(context).bottom + 32,
+                    ),
                     buildDefaultDragHandles: false,
                     itemCount: tracks.length,
                     onReorderItem: (oldIndex, newIndex) {
@@ -227,7 +229,7 @@ class PlaylistDetailPage extends ConsumerWidget {
                       final song = tracks[index];
                       final isActive = activeSong?.id == song.id;
                       return Dismissible(
-                        key: ValueKey('pl_${playlist.id}_${song.id}_$index'),
+                        key: ValueKey('pl_${playlist.id}_${song.id}'),
                         direction: DismissDirection.endToStart,
                         background: Container(
                           color: OxColors.accent.withValues(alpha: 0.2),
@@ -399,10 +401,10 @@ class PlaylistDetailPage extends ConsumerWidget {
       ),
     );
     if (confirmed == true) {
-      await ref.read(playlistDaoProvider).deletePlaylist(playlist.id);
       if (context.mounted) {
         Navigator.of(context).pop();
       }
+      await ref.read(playlistDaoProvider).deletePlaylist(playlist.id);
     }
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:audio_service/audio_service.dart';
@@ -256,6 +257,9 @@ class PlayerService extends ChangeNotifier {
 
     final uri = await _resolveUriOrNull(song.filePath);
     if (uri != null && _player != null) {
+      if (uri.scheme == 'file' && !await File.fromUri(uri).exists()) {
+        return;
+      }
       try {
         final loadedDuration = await _player.setAudioSource(
           AudioSource.uri(uri),
@@ -264,6 +268,7 @@ class PlayerService extends ChangeNotifier {
         if (loadedDuration != null && loadedDuration > Duration.zero) {
           _trackedDuration = loadedDuration;
           _snapshot = _snapshot.copyWith(duration: loadedDuration);
+          _persistDiscoveredDuration(song, loadedDuration);
           notifyListeners();
         }
         await _player.play();
@@ -271,6 +276,49 @@ class PlayerService extends ChangeNotifier {
         // Keep UI responsive even if local file is unreadable or test stubbed.
       }
     }
+  }
+
+  /// Removes a deleted library song cleanly from active queues and stops playback
+  /// if it was the active track.
+  Future<void> removeSongFromQueue(String songId) async {
+    final activeQueue = List<Song>.from(_snapshot.queue);
+    final origQueue = List<Song>.from(_originalQueue);
+    final removedActive = _snapshot.currentSong?.id == songId;
+
+    activeQueue.removeWhere((s) => s.id == songId);
+    origQueue.removeWhere((s) => s.id == songId);
+    _originalQueue = List<Song>.unmodifiable(origQueue);
+
+    if (activeQueue.isEmpty) {
+      _snapshot = const OxPlaybackSnapshot();
+      if (_player != null) {
+        try {
+          await _player.stop();
+        } catch (_) {}
+      }
+      _syncSystemMedia();
+      notifyListeners();
+      return;
+    }
+
+    var nextIdx = _snapshot.currentIndex;
+    if (removedActive) {
+      nextIdx = nextIdx.clamp(0, activeQueue.length - 1);
+      _snapshot = _snapshot.copyWith(queue: activeQueue, currentIndex: nextIdx);
+      await _loadAndPlayIndex(nextIdx);
+      return;
+    }
+
+    final currentId = _snapshot.currentSong?.id;
+    nextIdx = currentId == null
+        ? 0
+        : activeQueue.indexWhere((s) => s.id == currentId);
+    _snapshot = _snapshot.copyWith(
+      queue: activeQueue,
+      currentIndex: nextIdx >= 0 ? nextIdx : 0,
+    );
+    _syncSystemMedia();
+    notifyListeners();
   }
 
   Future<void> play() async {
@@ -502,11 +550,33 @@ class PlayerService extends ChangeNotifier {
     if (_trackedDuration != d) {
       _trackedDuration = d;
     }
+    final song = _snapshot.currentSong;
+    if (song != null && song.duration <= Duration.zero) {
+      _persistDiscoveredDuration(song, d);
+    }
     if (_snapshot.duration != d) {
       _snapshot = _snapshot.copyWith(duration: d);
       _syncSystemMedia();
       notifyListeners();
     }
+  }
+
+  void _persistDiscoveredDuration(Song song, Duration duration) {
+    if (song.duration > Duration.zero || duration <= Duration.zero) return;
+    final updated = song.copyWith(duration: duration);
+    final idx = _snapshot.queue.indexWhere((s) => s.id == song.id);
+    if (idx >= 0) {
+      final q = List<Song>.from(_snapshot.queue);
+      q[idx] = updated;
+      _snapshot = _snapshot.copyWith(queue: q);
+    }
+    final origIdx = _originalQueue.indexWhere((s) => s.id == song.id);
+    if (origIdx >= 0) {
+      final orig = List<Song>.from(_originalQueue);
+      orig[origIdx] = updated;
+      _originalQueue = List<Song>.unmodifiable(orig);
+    }
+    unawaited(songDao.updateSongDuration(song.id, duration));
   }
 
   void _resetPlayTracking(Song song) {
