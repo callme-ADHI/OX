@@ -435,29 +435,28 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                           onPressed: tracks.isEmpty
                               ? null
                               : () async {
-                                  // Omit initialIndex so Shuffle starts at a
-                                  // genuine random song in random order.
                                   await ref
                                       .read(playerServiceProvider)
-                                      .playSongList(
-                                        tracks,
-                                        shuffle: true,
-                                      );
-                                  widget.onOpenPlay();
+                                      .toggleOrStartShuffle(tracks);
                                 },
                           icon: const Icon(
                             Icons.shuffle_rounded,
-                            color: OxColors.accent,
+                            color: OxColors.textPrimary,
                             size: 20,
                           ),
                           label: const Text(
                             'Shuffle',
-                            style: TextStyle(color: OxColors.accent),
+                            style: TextStyle(color: OxColors.textPrimary),
                           ),
                           style: OutlinedButton.styleFrom(
-                            backgroundColor: OxColors.surface,
-                            side:
-                                const BorderSide(color: OxColors.borderSubtle),
+                            backgroundColor: playback.shuffleEnabled
+                                ? OxColors.accent
+                                : OxColors.surface,
+                            side: BorderSide(
+                              color: playback.shuffleEnabled
+                                  ? OxColors.accent
+                                  : OxColors.borderSubtle,
+                            ),
                             padding: const EdgeInsets.symmetric(vertical: 12),
                           ),
                         ),

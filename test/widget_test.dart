@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:ox/core/constants/ox_constants.dart';
 import 'package:ox/core/providers/providers.dart';
+import 'package:ox/core/theme/ox_theme.dart';
 import 'package:ox/data/db/ox_database.dart';
 import 'package:ox/data/models/resolved_link.dart';
 import 'package:ox/data/models/song.dart';
@@ -676,7 +677,33 @@ void main() {
     // Go to All Songs.
     container.read(pageIndexProvider.notifier).setPage(OxConstants.pageAllSongs);
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('all_songs_shuffle_btn')), findsOneWidget);
+    final allShuffleBtnFinder =
+        find.byKey(const ValueKey('all_songs_shuffle_btn'));
+    expect(allShuffleBtnFinder, findsOneWidget);
+
+    // Shuffle starts OFF (neutral surface) -> tap turns it ON (red) -> tap again restores normal order.
+    expect(playerService.shuffleEnabled, isFalse);
+    await tester.tap(allShuffleBtnFinder);
+    await tester.pumpAndSettle();
+    expect(playerService.shuffleEnabled, isTrue);
+    final shuffleOnStyle = tester
+        .widget<ButtonStyleButton>(allShuffleBtnFinder)
+        .style;
+    expect(shuffleOnStyle?.backgroundColor?.resolve({}), OxColors.accent);
+
+    await tester.tap(allShuffleBtnFinder);
+    await tester.pumpAndSettle();
+    expect(playerService.shuffleEnabled, isFalse);
+    expect(playerService.queue.map((s) => s.id), ['t1', 't2', 't3']);
+    final shuffleOffStyle = tester
+        .widget<ButtonStyleButton>(allShuffleBtnFinder)
+        .style;
+    expect(shuffleOffStyle?.backgroundColor?.resolve({}), OxColors.surface);
+    await playerService.stop();
+    while (playerService.queue.isNotEmpty) {
+      await playerService.removeQueueEntryAt(0);
+    }
+    await tester.pumpAndSettle();
 
     // Swipe right on Breeze to Play Next (queues it as track 0 since idle).
     await tester.fling(

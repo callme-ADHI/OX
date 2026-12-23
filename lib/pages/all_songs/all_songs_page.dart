@@ -319,25 +319,28 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                         child: OutlinedButton.icon(
                           key: const ValueKey('all_songs_shuffle_btn'),
                           onPressed: () async {
-                            await ref.read(playerServiceProvider).playSongList(
-                                  songs,
-                                  shuffle: true,
-                                );
-                            widget.onOpenPlay();
+                            await ref
+                                .read(playerServiceProvider)
+                                .toggleOrStartShuffle(songs);
                           },
                           icon: const Icon(
                             Icons.shuffle_rounded,
-                            color: OxColors.accent,
+                            color: OxColors.textPrimary,
                             size: 18,
                           ),
                           label: const Text(
                             'Shuffle',
-                            style: TextStyle(color: OxColors.accent),
+                            style: TextStyle(color: OxColors.textPrimary),
                           ),
                           style: OutlinedButton.styleFrom(
-                            backgroundColor: OxColors.surface,
-                            side:
-                                const BorderSide(color: OxColors.borderSubtle),
+                            backgroundColor: playback.shuffleEnabled
+                                ? OxColors.accent
+                                : OxColors.surface,
+                            side: BorderSide(
+                              color: playback.shuffleEnabled
+                                  ? OxColors.accent
+                                  : OxColors.borderSubtle,
+                            ),
                             padding: const EdgeInsets.symmetric(vertical: 10),
                           ),
                         ),

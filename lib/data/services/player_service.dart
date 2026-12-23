@@ -310,6 +310,29 @@ class PlayerService extends ChangeNotifier {
     await playSongList([song], initialIndex: 0);
   }
 
+  bool _isSameContext(List<Song> songs) {
+    if (_originalQueue.length != songs.length || songs.isEmpty) return false;
+    final origIds = _originalQueue.map((s) => s.id).toSet();
+    final targetIds = songs.map((s) => s.id).toSet();
+    return origIds.length == targetIds.length && origIds.containsAll(targetIds);
+  }
+
+  /// Toggles shuffle cleanly: if shuffle is already on, restores normal order;
+  /// if off and playback is already in [songs]'s context, shuffles in-place;
+  /// otherwise starts playing [songs] from a random track in shuffled order.
+  Future<void> toggleOrStartShuffle(List<Song> songs) async {
+    if (songs.isEmpty) return;
+    if (_snapshot.shuffleEnabled) {
+      toggleShuffle();
+      return;
+    }
+    if (_isSameContext(songs) && _snapshot.currentSong != null) {
+      toggleShuffle();
+      return;
+    }
+    await playSongList(songs, shuffle: true);
+  }
+
   Future<void> _seedQueueFromIdle(List<OxQueueEntry> seeded) async {
     if (seeded.isEmpty) return;
     final first = seeded.first.song;

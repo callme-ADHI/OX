@@ -53,16 +53,19 @@ class HomePage extends ConsumerWidget {
                 if (allSongs.isNotEmpty)
                   IconButton(
                     key: const ValueKey('home_shuffle_library_btn'),
-                    tooltip: 'Shuffle Library',
+                    tooltip: playback.shuffleEnabled
+                        ? 'Shuffle On (tap for normal order)'
+                        : 'Shuffle Library',
                     onPressed: () async {
                       await ref
                           .read(playerServiceProvider)
-                          .playSongList(allSongs, shuffle: true);
-                      onOpenPlay();
+                          .toggleOrStartShuffle(allSongs);
                     },
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.shuffle_rounded,
-                      color: OxColors.accent,
+                      color: playback.shuffleEnabled
+                          ? OxColors.accent
+                          : OxColors.textPrimary,
                       size: 22,
                     ),
                   ),
