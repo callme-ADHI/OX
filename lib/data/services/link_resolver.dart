@@ -71,10 +71,34 @@ class LinkResolver {
     'www.youtube-nocookie.com',
   };
 
+  static const Set<String> _spotifyHosts = {
+    'open.spotify.com',
+    'play.spotify.com',
+    'spotify.com',
+    'www.spotify.com',
+  };
+
+  static const Set<String> _spotifyShortHosts = {
+    'spotify.link',
+    'spoti.fi',
+  };
+
   /// Normalizes pasted text or share-sheet snippets into a clean http/https URI.
   static Uri? normalizeUri(String rawInput) {
     final trimmed = rawInput.trim();
     if (trimmed.isEmpty) return null;
+
+    // Support `spotify:track:<id>`, `spotify:album:<id>`, `spotify:playlist:<id>`.
+    final spotifyUriMatch = RegExp(
+      r'^spotify:(track|album|playlist):([A-Za-z0-9]+)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (spotifyUriMatch != null) {
+      return Uri.https(
+        'open.spotify.com',
+        '/${spotifyUriMatch.group(1)!.toLowerCase()}/${spotifyUriMatch.group(2)!}',
+      );
+    }
 
     String? candidate;
     final urlMatch = RegExp(
@@ -166,6 +190,29 @@ class LinkResolver {
     return VideoId.parseVideoId(uri.toString());
   }
 
+  /// Extracts `{kind: 'track'|'playlist'|'album', id: '...'}` from a Spotify URL.
+  static ({String kind, String id})? extractSpotifyResource(Uri uri) {
+    final host = uri.host.toLowerCase();
+    if (!_spotifyHosts.contains(host)) return null;
+
+    var segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segs.isNotEmpty && segs.first.toLowerCase().startsWith('intl-')) {
+      segs = segs.sublist(1);
+    }
+    if (segs.isNotEmpty && segs.first.toLowerCase() == 'embed') {
+      segs = segs.sublist(1);
+    }
+    if (segs.length < 2) return null;
+
+    final kind = segs[0].toLowerCase();
+    final id = segs[1];
+    if ((kind == 'track' || kind == 'playlist' || kind == 'album') &&
+        RegExp(r'^[A-Za-z0-9]+$').hasMatch(id)) {
+      return (kind: kind, id: id);
+    }
+    return null;
+  }
+
   /// Synchronous classification used for pattern-matching routing & unit tests.
   static ({LinkSource source, bool isPlaylist}) classifyUri(Uri uri) {
     final host = uri.host.toLowerCase();
@@ -179,6 +226,13 @@ class LinkResolver {
       final isPlaylist =
           !isRadioMix && ((listId != null && listId.isNotEmpty) || isPlaylistPath);
       return (source: LinkSource.youtube, isPlaylist: isPlaylist);
+    }
+
+    if (_spotifyHosts.contains(host) || _spotifyShortHosts.contains(host)) {
+      final res = extractSpotifyResource(uri);
+      final isPlaylist =
+          res != null && (res.kind == 'playlist' || res.kind == 'album');
+      return (source: LinkSource.spotify, isPlaylist: isPlaylist);
     }
 
     final ext = p.extension(uri.path).toLowerCase();
@@ -202,12 +256,442 @@ class LinkResolver {
     switch (classification.source) {
       case LinkSource.youtube:
         return _resolveYouTube(uri, isPlaylist: classification.isPlaylist);
+      case LinkSource.spotify:
+        return _resolveSpotify(uri);
       case LinkSource.direct:
         return _resolveDirect(uri);
       case LinkSource.generic:
         return _resolveGeneric(uri);
     }
   }
+
+  Future<ResolvedLink> _resolveSpotify(Uri initialUri) async {
+    try {
+      var uri = initialUri;
+      final initialHost = uri.host.toLowerCase();
+      if (_spotifyShortHosts.contains(initialHost)) {
+        final redirectResp = await _dio.getUri<ResponseBody>(
+          uri,
+          options: Options(
+            responseType: ResponseType.stream,
+            validateStatus: (s) => s != null && s < 400,
+          ),
+        );
+        _discardStream(redirectResp);
+        uri = redirectResp.realUri;
+      }
+
+      final resource = extractSpotifyResource(uri);
+      if (resource == null) {
+        return ResolvedLink.unsupported(
+          originalUrl: initialUri.toString(),
+          source: LinkSource.spotify,
+          message: 'Only Spotify track, album, and playlist links are supported.',
+        );
+      }
+
+      final canonicalUrl =
+          'https://open.spotify.com/${resource.kind}/${resource.id}';
+      final embedUrl =
+          'https://open.spotify.com/embed/${resource.kind}/${resource.id}';
+
+      final embedData = await _fetchSpotifyEmbedData(embedUrl);
+      final entity = embedData.entity;
+
+      if (resource.kind == 'track') {
+        String? title =
+            (entity?['title'] ?? entity?['name'])?.toString().trim();
+        String? artist = _extractSpotifyEntityArtists(entity);
+        int? durationMs = (entity?['duration'] as num?)?.toInt();
+        String? thumbUrl = _extractSpotifyCoverUrl(entity);
+
+        if (title == null || title.isEmpty || thumbUrl == null) {
+          final oembed = await _fetchSpotifyOembed(canonicalUrl);
+          if (oembed != null) {
+            if (title == null || title.isEmpty) {
+              title = oembed['title']?.toString().trim();
+            }
+            thumbUrl ??= oembed['thumbnail_url']?.toString().trim();
+          }
+        }
+
+        if (title == null || title.isEmpty) {
+          return ResolvedLink.unsupported(
+            originalUrl: initialUri.toString(),
+            source: LinkSource.spotify,
+            message: 'Could not read metadata for this Spotify track.',
+          );
+        }
+
+        return ResolvedLink(
+          type: ResolvedLinkType.single,
+          source: LinkSource.spotify,
+          originalUrl: initialUri.toString(),
+          items: [
+            ResolvedTrackMeta(
+              id: resource.id,
+              sourceUrl: canonicalUrl,
+              title: title,
+              artist: (artist != null && artist.isNotEmpty)
+                  ? artist
+                  : 'Spotify Artist',
+              source: LinkSource.spotify,
+              duration: durationMs != null && durationMs > 0
+                  ? Duration(milliseconds: durationMs)
+                  : null,
+              thumbnailUrl: thumbUrl,
+            ),
+          ],
+        );
+      }
+
+      // Playlist or Album
+      if (entity == null) {
+        return ResolvedLink.unsupported(
+          originalUrl: initialUri.toString(),
+          source: LinkSource.spotify,
+          message:
+              'Could not load tracks from this Spotify ${resource.kind}. Make sure it is public.',
+        );
+      }
+
+      final collectionTitle =
+          (entity['title'] ?? entity['name'])?.toString().trim() ??
+              'Spotify ${resource.kind == 'album' ? 'Album' : 'Playlist'}';
+      final fallbackArtist = _cleanSpotifyText(
+        entity['subtitle']?.toString() ?? '',
+      );
+      final coverUrl = _extractSpotifyCoverUrl(entity);
+
+      final items = <ResolvedTrackMeta>[];
+      // Embed payloads cap playlist trackList at 100 entries. When an anonymous
+      // accessToken is embedded, paginate Spotify Pathfinder to fetch ALL tracks
+      // (including per-track artwork).
+      if (resource.kind == 'playlist' && embedData.accessToken != null) {
+        final fullPlaylistTracks = await _fetchAllSpotifyPlaylistTracks(
+          playlistId: resource.id,
+          accessToken: embedData.accessToken!,
+          fallbackCoverUrl: coverUrl,
+        );
+        items.addAll(fullPlaylistTracks);
+      }
+
+      if (items.isEmpty) {
+        final rawTracks = entity['trackList'];
+        if (rawTracks is List) {
+          for (final entry in rawTracks) {
+            if (entry is! Map) continue;
+            final rawTitle = _cleanSpotifyText(entry['title']?.toString() ?? '');
+            if (rawTitle.isEmpty) continue;
+
+            final rawUri = entry['uri']?.toString() ?? '';
+            String trackId = _uuid.v4();
+            String trackUrl = canonicalUrl;
+            final trackMatch =
+                RegExp(r'^spotify:track:([A-Za-z0-9]+)$').firstMatch(rawUri);
+            if (trackMatch != null) {
+              trackId = trackMatch.group(1)!;
+              trackUrl = 'https://open.spotify.com/track/$trackId';
+            }
+
+            final entryArtist =
+                _cleanSpotifyText(entry['subtitle']?.toString() ?? '');
+            final durMs = (entry['duration'] as num?)?.toInt();
+
+            items.add(
+              ResolvedTrackMeta(
+                id: trackId,
+                sourceUrl: trackUrl,
+                title: rawTitle,
+                artist: entryArtist.isNotEmpty
+                    ? entryArtist
+                    : (fallbackArtist.isNotEmpty
+                        ? fallbackArtist
+                        : 'Spotify Artist'),
+                source: LinkSource.spotify,
+                duration: durMs != null && durMs > 0
+                    ? Duration(milliseconds: durMs)
+                    : null,
+                thumbnailUrl: coverUrl,
+              ),
+            );
+          }
+        }
+      }
+
+      if (items.isEmpty) {
+        return ResolvedLink.unsupported(
+          originalUrl: initialUri.toString(),
+          source: LinkSource.spotify,
+          message: 'No tracks found inside this Spotify ${resource.kind}.',
+        );
+      }
+
+      return ResolvedLink(
+        type: ResolvedLinkType.playlist,
+        source: LinkSource.spotify,
+        originalUrl: initialUri.toString(),
+        playlistTitle: collectionTitle,
+        items: items,
+      );
+    } catch (e) {
+      return ResolvedLink.unsupported(
+        originalUrl: initialUri.toString(),
+        source: LinkSource.spotify,
+        message: 'Spotify lookup failed: $e',
+      );
+    }
+  }
+
+  Future<({Map<String, dynamic>? entity, String? accessToken})>
+      _fetchSpotifyEmbedData(String embedUrl) async {
+    try {
+      final resp = await _dio.get<String>(
+        embedUrl,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: const {
+            'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,*/*',
+          },
+          validateStatus: (s) => s == 200,
+        ),
+      );
+      final html = resp.data;
+      if (html == null || html.isEmpty) {
+        return (entity: null, accessToken: null);
+      }
+      final doc = html_parser.parse(html);
+      final nextScript = doc.querySelector('script#__NEXT_DATA__')?.text;
+      if (nextScript != null && nextScript.trim().isNotEmpty) {
+        final decoded = jsonDecode(nextScript);
+        if (decoded is Map<String, dynamic>) {
+          final state = decoded['props']?['pageProps']?['state'];
+          final entity = state?['data']?['entity'];
+          final token =
+              state?['settings']?['session']?['accessToken']?.toString();
+          return (
+            entity: entity is Map<String, dynamic> ? entity : null,
+            accessToken: (token != null && token.isNotEmpty) ? token : null,
+          );
+        }
+      }
+      final stateScript = doc.querySelector('script#initial-state')?.text;
+      if (stateScript != null && stateScript.trim().isNotEmpty) {
+        final decoded = jsonDecode(utf8.decode(base64Decode(stateScript.trim())));
+        if (decoded is Map<String, dynamic>) {
+          final entity = decoded['data']?['entity'];
+          return (
+            entity: entity is Map<String, dynamic> ? entity : null,
+            accessToken: null,
+          );
+        }
+      }
+    } catch (_) {
+      // Allow oEmbed fallback.
+    }
+    return (entity: null, accessToken: null);
+  }
+
+  Future<List<ResolvedTrackMeta>> _fetchAllSpotifyPlaylistTracks({
+    required String playlistId,
+    required String accessToken,
+    String? fallbackCoverUrl,
+    int maxTracks = 1000,
+  }) async {
+    const pageLimit = 100;
+    const hash =
+        '7982b11e21535cd2594badc40030b745671b61a1fa66766e569d45e6364f3422';
+    final items = <ResolvedTrackMeta>[];
+    var offset = 0;
+
+    try {
+      while (items.length < maxTracks) {
+        final resp = await _dio.post<dynamic>(
+          'https://api-partner.spotify.com/pathfinder/v1/query',
+          data: {
+            'variables': {
+              'uri': 'spotify:playlist:$playlistId',
+              'offset': offset,
+              'limit': pageLimit,
+            },
+            'operationName': 'fetchPlaylistContents',
+            'extensions': {
+              'persistedQuery': {
+                'version': 1,
+                'sha256Hash': hash,
+              },
+            },
+          },
+          options: Options(
+            sendTimeout: const Duration(seconds: 6),
+            receiveTimeout: const Duration(seconds: 8),
+            headers: {
+              'Authorization': 'Bearer $accessToken',
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'Origin': 'https://open.spotify.com',
+              'Referer': 'https://open.spotify.com/',
+              'app-platform': 'WebPlayer',
+              'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            },
+            validateStatus: (s) => s == 200,
+          ),
+        );
+
+        final map = resp.data is Map<String, dynamic>
+            ? resp.data as Map<String, dynamic>
+            : jsonDecode(resp.data.toString()) as Map<String, dynamic>;
+        final content = map['data']?['playlistV2']?['content'];
+        if (content is! Map) break;
+
+        final totalCount = (content['totalCount'] as num?)?.toInt() ?? 0;
+        final rawItems = content['items'];
+        if (rawItems is! List || rawItems.isEmpty) break;
+
+        for (final entry in rawItems) {
+          if (entry is! Map) continue;
+          final trackData = entry['itemV2']?['data'];
+          if (trackData is! Map) continue;
+          if (trackData['__typename']?.toString() != 'Track') continue;
+
+          final trackTitle =
+              _cleanSpotifyText(trackData['name']?.toString() ?? '');
+          if (trackTitle.isEmpty) continue;
+
+          final trackUri = trackData['uri']?.toString() ?? '';
+          final idMatch =
+              RegExp(r'^spotify:track:([A-Za-z0-9]+)$').firstMatch(trackUri);
+          final trackId = idMatch?.group(1) ?? _uuid.v4();
+          final trackUrl = idMatch != null
+              ? 'https://open.spotify.com/track/$trackId'
+              : 'https://open.spotify.com/playlist/$playlistId';
+
+          final artistItems = trackData['artists']?['items'];
+          final artistNames = <String>[];
+          if (artistItems is List) {
+            for (final a in artistItems.whereType<Map>()) {
+              final name =
+                  _cleanSpotifyText(a['profile']?['name']?.toString() ?? '');
+              if (name.isNotEmpty) artistNames.add(name);
+            }
+          }
+
+          final durMs =
+              (trackData['trackDuration']?['totalMilliseconds'] as num?)
+                  ?.toInt();
+
+          String? trackCover = fallbackCoverUrl;
+          final sources = trackData['albumOfTrack']?['coverArt']?['sources'];
+          if (sources is List && sources.isNotEmpty) {
+            String? bestUrl;
+            var bestWidth = -1;
+            for (final s in sources.whereType<Map>()) {
+              final u = s['url']?.toString();
+              final w = (s['width'] as num?)?.toInt() ?? 0;
+              if (u != null && u.isNotEmpty && w >= bestWidth) {
+                bestWidth = w;
+                bestUrl = u;
+              }
+            }
+            if (bestUrl != null) trackCover = bestUrl;
+          }
+
+          items.add(
+            ResolvedTrackMeta(
+              id: trackId,
+              sourceUrl: trackUrl,
+              title: trackTitle,
+              artist: artistNames.isNotEmpty
+                  ? artistNames.join(', ')
+                  : 'Spotify Artist',
+              source: LinkSource.spotify,
+              duration:
+                  durMs != null && durMs > 0 ? Duration(milliseconds: durMs) : null,
+              thumbnailUrl: trackCover,
+            ),
+          );
+          if (items.length >= maxTracks) break;
+        }
+
+        offset += rawItems.length;
+        if (offset >= totalCount || rawItems.length < pageLimit) break;
+      }
+    } catch (_) {
+      // Partial or empty Pathfinder result falls back to embed trackList if needed.
+    }
+    return items;
+  }
+
+  Future<Map<String, dynamic>?> _fetchSpotifyOembed(String spotifyUrl) async {
+    try {
+      final oembedUri = Uri.https(
+        'open.spotify.com',
+        '/oembed',
+        {'url': spotifyUrl},
+      );
+      final resp = await _dio.getUri<dynamic>(
+        oembedUri,
+        options: Options(validateStatus: (s) => s == 200),
+      );
+      if (resp.data is Map<String, dynamic>) {
+        return resp.data as Map<String, dynamic>;
+      }
+      if (resp.data is String) {
+        final parsed = jsonDecode(resp.data as String);
+        if (parsed is Map<String, dynamic>) return parsed;
+      }
+    } catch (_) {
+      // Ignore oEmbed failure.
+    }
+    return null;
+  }
+
+  static String? _extractSpotifyEntityArtists(Map<String, dynamic>? entity) {
+    if (entity == null) return null;
+    final artistsRaw = entity['artists'];
+    if (artistsRaw is List) {
+      final names = artistsRaw
+          .whereType<Map>()
+          .map((a) => _cleanSpotifyText(a['name']?.toString() ?? ''))
+          .where((n) => n.isNotEmpty)
+          .toList();
+      if (names.isNotEmpty) return names.join(', ');
+    }
+    final sub = _cleanSpotifyText(entity['subtitle']?.toString() ?? '');
+    return sub.isNotEmpty ? sub : null;
+  }
+
+  static String? _extractSpotifyCoverUrl(Map<String, dynamic>? entity) {
+    if (entity == null) return null;
+    final coverSources = entity['coverArt']?['sources'];
+    if (coverSources is List && coverSources.isNotEmpty) {
+      for (final s in coverSources.whereType<Map>()) {
+        final url = s['url']?.toString();
+        if (url != null && url.isNotEmpty) return url;
+      }
+    }
+    final visualImages = entity['visualIdentity']?['image'];
+    if (visualImages is List && visualImages.isNotEmpty) {
+      String? bestUrl;
+      var bestWidth = -1;
+      for (final img in visualImages.whereType<Map>()) {
+        final url = img['url']?.toString();
+        final width = (img['maxWidth'] as num?)?.toInt() ?? 0;
+        if (url != null && url.isNotEmpty && width >= bestWidth) {
+          bestWidth = width;
+          bestUrl = url;
+        }
+      }
+      if (bestUrl != null) return bestUrl;
+    }
+    return null;
+  }
+
+  static String _cleanSpotifyText(String raw) =>
+      raw.replaceAll('\u00a0', ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
 
   Future<ResolvedLink> _resolveYouTube(
     Uri uri, {
@@ -242,9 +726,9 @@ class LinkResolver {
             try {
               final videos = await yt.playlists
                   .getVideos(listParam)
-                  .take(100)
+                  .take(500)
                   .toList()
-                  .timeout(const Duration(seconds: 20));
+                  .timeout(const Duration(seconds: 35));
               if (videos.isNotEmpty) {
                 final items = videos
                     .map(
@@ -420,144 +904,83 @@ class LinkResolver {
     String listId, {
     required String originalUrl,
     required String fallbackTitle,
+    int maxTracks = 1000,
   }) async {
     try {
       final browseId = listId.startsWith('VL') ? listId : 'VL$listId';
-      final res = await _dio.post<dynamic>(
-        'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
-        data: {
-          'context': {
-            'client': {
-              'clientName': 'WEB',
-              'clientVersion': '2.20250312.04.00',
-              'hl': 'en',
-              'gl': 'US',
-            },
-          },
-          'browseId': browseId,
-        },
-        options: Options(
-          headers: const {
-            'Content-Type': 'application/json',
-            'Origin': 'https://www.youtube.com',
-            'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-          },
-          validateStatus: (s) => s != null && s < 400,
-        ),
-      );
-      final dynamic data =
-          res.data is Map || res.data is List ? res.data : json.decode(res.data.toString());
-
       String playlistTitle = fallbackTitle;
-      final headerTitles = <String>[];
-      final legacyRenderers = <Map<String, dynamic>>[];
-      final lockups = <Map<String, dynamic>>[];
-      _collectPlaylistNodes(data, legacyRenderers, lockups, headerTitles);
-      if (headerTitles.isNotEmpty) {
-        playlistTitle = headerTitles.first;
-      }
-
       final seenIds = <String>{};
       final items = <ResolvedTrackMeta>[];
+      final seenTokens = <String>{};
+      String? nextContinuation;
 
-      for (final lockup in lockups) {
-        final vid = lockup['contentId']?.toString();
-        if (vid == null ||
-            vid.length != 11 ||
-            !seenIds.add(vid)) {
-          continue;
-        }
-        final lockupMeta =
-            (lockup['metadata'] as Map?)?['lockupMetadataViewModel'] as Map?;
-        final rawTitle =
-            (lockupMeta?['title'] as Map?)?['content']?.toString().trim() ??
-                'YouTube Audio';
-
-        String author = 'YouTube';
-        final rows = ((lockupMeta?['metadata']
-                as Map?)?['contentMetadataViewModel'] as Map?)?['metadataRows'];
-        if (rows is List && rows.isNotEmpty && rows.first is Map) {
-          final parts = (rows.first as Map)['metadataParts'];
-          if (parts is List && parts.isNotEmpty && parts.first is Map) {
-            final text = ((parts.first as Map)['text'] as Map?)?['content']
-                ?.toString()
-                .trim();
-            if (text != null && text.isNotEmpty) {
-              author = text;
-            }
-          }
-        }
-
-        Duration? duration;
-        String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
-        final thumbVm =
-            (lockup['contentImage'] as Map?)?['thumbnailViewModel'] as Map?;
-        final sources = (thumbVm?['image'] as Map?)?['sources'];
-        if (sources is List && sources.isNotEmpty && sources.last is Map) {
-          thumb = (sources.last as Map)['url']?.toString() ?? thumb;
-        }
-        final overlays = thumbVm?['overlays'];
-        if (overlays is List) {
-          for (final ov in overlays) {
-            if (ov is! Map) continue;
-            final badges =
-                (ov['thumbnailBottomOverlayViewModel'] as Map?)?['badges'];
-            if (badges is List && badges.isNotEmpty && badges.first is Map) {
-              final badgeText = ((badges.first as Map)['thumbnailBadgeViewModel']
-                      as Map?)?['text']
-                  ?.toString();
-              final parsedDur = _parseColonDuration(badgeText);
-              if (parsedDur != null) {
-                duration = parsedDur;
-                break;
-              }
-            }
-          }
-        }
-
-        items.add(
-          _videoToMeta(
-            videoId: vid,
-            sourceUrl: 'https://www.youtube.com/watch?v=$vid',
-            rawTitle: rawTitle,
-            author: author,
-            duration: duration,
-            thumbnailUrl: thumb,
+      for (var page = 0; page < 10 && items.length < maxTracks; page++) {
+        final res = await _dio.post<dynamic>(
+          'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
+          data: {
+            'context': {
+              'client': {
+                'clientName': 'WEB',
+                'clientVersion': '2.20260708.00.00',
+                'hl': 'en',
+                'gl': 'US',
+              },
+            },
+            if (page == 0)
+              'browseId': browseId
+            else
+              'continuation': nextContinuation,
+          },
+          options: Options(
+            headers: const {
+              'Content-Type': 'application/json',
+              'Origin': 'https://www.youtube.com',
+              'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+            },
+            validateStatus: (s) => s != null && s < 400,
           ),
         );
-        if (items.length >= 100) break;
-      }
+        final dynamic data = res.data is Map || res.data is List
+            ? res.data
+            : json.decode(res.data.toString());
 
-      if (items.length < 100) {
-        for (final r in legacyRenderers) {
-          final vid = r['videoId']?.toString();
-          if (vid == null || vid.isEmpty || !seenIds.add(vid)) continue;
-          final rawTitle = _extractInnertubeText(r['title']) ?? 'YouTube Audio';
-          final author = _extractInnertubeText(r['shortBylineText']) ??
-              _extractInnertubeText(r['longBylineText']) ??
-              'YouTube';
-          final secs = int.tryParse(r['lengthSeconds']?.toString() ?? '');
-          String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
-          final thumbList = (r['thumbnail'] as Map?)?['thumbnails'];
-          if (thumbList is List &&
-              thumbList.isNotEmpty &&
-              thumbList.last is Map) {
-            thumb = (thumbList.last as Map)['url']?.toString() ?? thumb;
-          }
-          items.add(
-            _videoToMeta(
-              videoId: vid,
-              sourceUrl: 'https://www.youtube.com/watch?v=$vid',
-              rawTitle: rawTitle,
-              author: author,
-              duration:
-                  (secs != null && secs > 0) ? Duration(seconds: secs) : null,
-              thumbnailUrl: thumb,
-            ),
-          );
-          if (items.length >= 100) break;
+        final headerTitles = <String>[];
+        final legacyRenderers = <Map<String, dynamic>>[];
+        final lockups = <Map<String, dynamic>>[];
+        final continuations = <String>[];
+        _collectPlaylistNodes(
+          data,
+          legacyRenderers,
+          lockups,
+          headerTitles,
+          continuations,
+        );
+        if (page == 0 && headerTitles.isNotEmpty) {
+          playlistTitle = headerTitles.first;
         }
+
+        _appendYouTubePlaylistLockups(
+          lockups: lockups,
+          seenIds: seenIds,
+          items: items,
+          maxTracks: maxTracks,
+        );
+        _appendYouTubeLegacyRenderers(
+          renderers: legacyRenderers,
+          seenIds: seenIds,
+          items: items,
+          maxTracks: maxTracks,
+        );
+
+        nextContinuation = null;
+        for (final token in continuations) {
+          if (seenTokens.add(token)) {
+            nextContinuation = token;
+            break;
+          }
+        }
+        if (nextContinuation == null) break;
       }
 
       if (items.isEmpty) return null;
@@ -573,11 +996,121 @@ class LinkResolver {
     }
   }
 
+  void _appendYouTubePlaylistLockups({
+    required List<Map<String, dynamic>> lockups,
+    required Set<String> seenIds,
+    required List<ResolvedTrackMeta> items,
+    required int maxTracks,
+  }) {
+    for (final lockup in lockups) {
+      if (items.length >= maxTracks) break;
+      final vid = lockup['contentId']?.toString();
+      if (vid == null || vid.length != 11 || !seenIds.add(vid)) {
+        continue;
+      }
+      final lockupMeta =
+          (lockup['metadata'] as Map?)?['lockupMetadataViewModel'] as Map?;
+      final rawTitle =
+          (lockupMeta?['title'] as Map?)?['content']?.toString().trim() ??
+              'YouTube Audio';
+
+      String author = 'YouTube';
+      final rows = ((lockupMeta?['metadata']
+              as Map?)?['contentMetadataViewModel'] as Map?)?['metadataRows'];
+      if (rows is List && rows.isNotEmpty && rows.first is Map) {
+        final parts = (rows.first as Map)['metadataParts'];
+        if (parts is List && parts.isNotEmpty && parts.first is Map) {
+          final text = ((parts.first as Map)['text'] as Map?)?['content']
+              ?.toString()
+              .trim();
+          if (text != null && text.isNotEmpty) {
+            author = text;
+          }
+        }
+      }
+
+      Duration? duration;
+      String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
+      final thumbVm =
+          (lockup['contentImage'] as Map?)?['thumbnailViewModel'] as Map?;
+      final sources = (thumbVm?['image'] as Map?)?['sources'];
+      if (sources is List && sources.isNotEmpty && sources.last is Map) {
+        thumb = (sources.last as Map)['url']?.toString() ?? thumb;
+      }
+      final overlays = thumbVm?['overlays'];
+      if (overlays is List) {
+        for (final ov in overlays) {
+          if (ov is! Map) continue;
+          final badges =
+              (ov['thumbnailBottomOverlayViewModel'] as Map?)?['badges'];
+          if (badges is List && badges.isNotEmpty && badges.first is Map) {
+            final badgeText = ((badges.first as Map)['thumbnailBadgeViewModel']
+                    as Map?)?['text']
+                ?.toString();
+            final parsedDur = _parseColonDuration(badgeText);
+            if (parsedDur != null) {
+              duration = parsedDur;
+              break;
+            }
+          }
+        }
+      }
+
+      items.add(
+        _videoToMeta(
+          videoId: vid,
+          sourceUrl: 'https://www.youtube.com/watch?v=$vid',
+          rawTitle: rawTitle,
+          author: author,
+          duration: duration,
+          thumbnailUrl: thumb,
+        ),
+      );
+    }
+  }
+
+  void _appendYouTubeLegacyRenderers({
+    required List<Map<String, dynamic>> renderers,
+    required Set<String> seenIds,
+    required List<ResolvedTrackMeta> items,
+    required int maxTracks,
+  }) {
+    for (final r in renderers) {
+      if (items.length >= maxTracks) break;
+      final vid = r['videoId']?.toString();
+      if (vid == null || vid.isEmpty || !seenIds.add(vid)) continue;
+      final rawTitle = _extractInnertubeText(r['title']) ?? 'YouTube Audio';
+      final author = _extractInnertubeText(r['shortBylineText']) ??
+          _extractInnertubeText(r['longBylineText']) ??
+          'YouTube';
+      final secs = int.tryParse(r['lengthSeconds']?.toString() ?? '');
+      String thumb = 'https://img.youtube.com/vi/$vid/hqdefault.jpg';
+      final thumbList = (r['thumbnail'] as Map?)?['thumbnails'];
+      if (thumbList is List &&
+          thumbList.isNotEmpty &&
+          thumbList.last is Map) {
+        thumb = (thumbList.last as Map)['url']?.toString() ?? thumb;
+      }
+      items.add(
+        _videoToMeta(
+          videoId: vid,
+          sourceUrl: 'https://www.youtube.com/watch?v=$vid',
+          rawTitle: rawTitle,
+          author: author,
+          duration:
+              (secs != null && secs > 0) ? Duration(seconds: secs) : null,
+          thumbnailUrl: thumb,
+        ),
+      );
+    }
+  }
+
   static void _collectPlaylistNodes(
     dynamic node,
     List<Map<String, dynamic>> renderers,
     List<Map<String, dynamic>> lockups,
     List<String> titles,
+    List<String> continuations,
   ) {
     if (node is Map) {
       final header = node['playlistHeaderRenderer'];
@@ -603,12 +1136,29 @@ class LinkResolver {
       if (vr is Map) {
         renderers.add(Map<String, dynamic>.from(vr));
       }
+      final contCmd = node['continuationCommand'];
+      if (contCmd is Map) {
+        final token = contCmd['token']?.toString().trim();
+        if (token != null && token.isNotEmpty) continuations.add(token);
+      }
       for (final value in node.values) {
-        _collectPlaylistNodes(value, renderers, lockups, titles);
+        _collectPlaylistNodes(
+          value,
+          renderers,
+          lockups,
+          titles,
+          continuations,
+        );
       }
     } else if (node is List) {
       for (final item in node) {
-        _collectPlaylistNodes(item, renderers, lockups, titles);
+        _collectPlaylistNodes(
+          item,
+          renderers,
+          lockups,
+          titles,
+          continuations,
+        );
       }
     }
   }
@@ -852,6 +1402,10 @@ class LinkResolver {
       if (finalClass.source == LinkSource.youtube) {
         _discardStream(response);
         return await _resolveYouTube(finalUri, isPlaylist: finalClass.isPlaylist);
+      }
+      if (finalClass.source == LinkSource.spotify) {
+        _discardStream(response);
+        return await _resolveSpotify(finalUri);
       }
 
       final contentType =

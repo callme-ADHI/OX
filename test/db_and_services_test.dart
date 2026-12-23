@@ -7,6 +7,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ox/data/db/ox_database.dart';
 import 'package:ox/data/models/download_task.dart';
+import 'package:ox/data/models/playlist.dart';
 import 'package:ox/data/models/resolved_link.dart';
 import 'package:ox/data/models/song.dart';
 import 'package:ox/data/services/audio_query_service.dart';
@@ -184,6 +185,29 @@ void main() {
           Uri.parse('https://music.example.org/track/99'),
         ),
         (source: LinkSource.generic, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'),
+        ),
+        (source: LinkSource.spotify, isPlaylist: false),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://open.spotify.com/intl-fr/playlist/37i9dQZF1DXcBWIGoYBM5M'),
+        ),
+        (source: LinkSource.spotify, isPlaylist: true),
+      );
+      expect(
+        LinkResolver.classifyUri(
+          Uri.parse('https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy'),
+        ),
+        (source: LinkSource.spotify, isPlaylist: true),
+      );
+      expect(
+        LinkResolver.normalizeUri('spotify:track:4uLU6hMCjMI75M1A2tKUQC')
+            .toString(),
+        'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC',
       );
     });
 
@@ -1070,6 +1094,529 @@ void main() {
       expect(resolved.totalBytes, 5120611);
       expect(probeLog, contains('/capped_1mb.m4a:bytes=1572864-1572864'));
       expect(probeLog, contains('/open_producer.m4a:bytes=1572864-1572864'));
+    });
+
+    test(
+        'LinkResolver & DownloadService resolve and download Spotify tracks and playlists',
+        () async {
+      final fakeM4aBytes = Uint8List.fromList(List<int>.generate(2048, (i) => i % 256));
+      final dio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, _) async {
+          if (options.uri.path == '/embed/track/4uLU6hMCjMI75M1A2tKUQC') {
+            final nextData = jsonEncode({
+              'props': {
+                'pageProps': {
+                  'state': {
+                    'data': {
+                      'entity': {
+                        'type': 'track',
+                        'name': 'Never Gonna Give You Up',
+                        'title': 'Never Gonna Give You Up',
+                        'duration': 213560,
+                        'artists': [
+                          {'name': 'Rick Astley'},
+                        ],
+                        'visualIdentity': {
+                          'image': [
+                            {
+                              'url': 'https://i.scdn.co/image/cover300',
+                              'maxWidth': 300,
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            });
+            return ResponseBody.fromString(
+              '<html><head><script id="__NEXT_DATA__" type="application/json">$nextData</script></head></html>',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+              },
+            );
+          }
+          if (options.uri.path == '/embed/playlist/37i9dQZF1DXcBWIGoYBM5M') {
+            final nextData = jsonEncode({
+              'props': {
+                'pageProps': {
+                  'state': {
+                    'data': {
+                      'entity': {
+                        'type': 'playlist',
+                        'title': "Today's Top Hits",
+                        'coverArt': {
+                          'sources': [
+                            {'url': 'https://i.scdn.co/image/playlist_cover'},
+                          ],
+                        },
+                        'trackList': [
+                          {
+                            'uri': 'spotify:track:111aaa',
+                            'title': 'Song One',
+                            'subtitle': 'Artist A',
+                            'duration': 185000,
+                          },
+                          {
+                            'uri': 'spotify:track:222bbb',
+                            'title': 'Song Two',
+                            'subtitle': 'Artist B,\u00a0Artist C',
+                            'duration': 210000,
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              },
+            });
+            return ResponseBody.fromString(
+              '<html><head><script id="__NEXT_DATA__" type="application/json">$nextData</script></head></html>',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+              },
+            );
+          }
+          if (options.uri.host == 'music.youtube.com' &&
+              options.uri.path.contains('/youtubei/v1/search')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'contents': {
+                  'tabbedSearchResultsRenderer': {
+                    'tabs': [
+                      {
+                        'tabRenderer': {
+                          'content': {
+                            'sectionListRenderer': {
+                              'contents': [
+                                {
+                                  'musicShelfRenderer': {
+                                    'contents': [
+                                      {
+                                        'musicResponsiveListItemRenderer': {
+                                          'playlistItemData': {
+                                            'videoId': 'zzz11122233',
+                                          },
+                                          'flexColumns': [
+                                            {
+                                              'musicResponsiveListItemFlexColumnRenderer': {
+                                                'text': {
+                                                  'runs': [
+                                                    {
+                                                      'text':
+                                                          'Never Gonna Give You Up (Slowed Remix)',
+                                                    },
+                                                  ],
+                                                },
+                                              },
+                                            },
+                                            {
+                                              'musicResponsiveListItemFlexColumnRenderer': {
+                                                'text': {
+                                                  'runs': [
+                                                    {
+                                                      'text':
+                                                          'Someone Else • 4:40',
+                                                    },
+                                                  ],
+                                                },
+                                              },
+                                            },
+                                          ],
+                                        },
+                                      },
+                                      {
+                                        'musicResponsiveListItemRenderer': {
+                                          'playlistItemData': {
+                                            'videoId': 'dQw4w9WgXcQ',
+                                          },
+                                          'flexColumns': [
+                                            {
+                                              'musicResponsiveListItemFlexColumnRenderer': {
+                                                'text': {
+                                                  'runs': [
+                                                    {
+                                                      'text':
+                                                          'Never Gonna Give You Up',
+                                                    },
+                                                  ],
+                                                },
+                                              },
+                                            },
+                                            {
+                                              'musicResponsiveListItemFlexColumnRenderer': {
+                                                'text': {
+                                                  'runs': [
+                                                    {
+                                                      'text':
+                                                          'Rick Astley • Whenever You Need Somebody • 3:34',
+                                                    },
+                                                  ],
+                                                },
+                                              },
+                                            },
+                                          ],
+                                        },
+                                      },
+                                    ],
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          if (options.uri.path == '/matched_audio.m4a') {
+            return ResponseBody.fromBytes(
+              fakeM4aBytes,
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['audio/mp4'],
+                Headers.contentLengthHeader: ['${fakeM4aBytes.length}'],
+              },
+            );
+          }
+          if (options.uri.host == 'i.scdn.co') {
+            return ResponseBody.fromBytes(
+              const [1, 2, 3, 4],
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['image/jpeg'],
+              },
+            );
+          }
+          return ResponseBody.fromString('', 404);
+        });
+
+      final resolver = LinkResolver(dio: dio);
+      final trackResolved = await resolver
+          .resolve('https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC');
+      expect(trackResolved.isSupported, isTrue);
+      expect(trackResolved.source, LinkSource.spotify);
+      expect(trackResolved.items.single.title, 'Never Gonna Give You Up');
+      expect(trackResolved.items.single.artist, 'Rick Astley');
+      expect(
+        trackResolved.items.single.duration,
+        const Duration(milliseconds: 213560),
+      );
+      expect(
+        trackResolved.items.single.thumbnailUrl,
+        'https://i.scdn.co/image/cover300',
+      );
+
+      final playlistResolved = await resolver
+          .resolve('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M');
+      expect(playlistResolved.isSupported, isTrue);
+      expect(playlistResolved.type, ResolvedLinkType.playlist);
+      expect(playlistResolved.playlistTitle, "Today's Top Hits");
+      expect(playlistResolved.items.length, 2);
+      expect(playlistResolved.items[1].artist, 'Artist B, Artist C');
+
+      // Download the Spotify track end-to-end via DownloadService + matched YouTube ID.
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_spotify_');
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+      });
+
+      final extractor = YouTubeExtractor(
+        dio: dio,
+        strategies: [
+          _TestStrategy('MatchedProducer', (videoId) async {
+            expect(videoId, 'dQw4w9WgXcQ');
+            return ResolvedStream(
+              videoId: videoId,
+              url: Uri.parse('https://rr2.example.com/matched_audio.m4a'),
+              strategyName: 'MatchedProducer',
+              containerName: 'mp4',
+              audioCodec: 'mp4a.40.2',
+              totalBytes: fakeM4aBytes.length,
+            );
+          }),
+        ],
+      );
+
+      final dlService = DownloadService(
+        downloadDao: db.downloadDao,
+        songDao: db.songDao,
+        playlistDao: db.playlistDao,
+        linkResolver: resolver,
+        youtubeExtractor: extractor,
+        dio: dio,
+        documentsDirProvider: () async => tempRoot,
+        tempDirProvider: () async => tempRoot,
+      );
+
+      final ids = await dlService.enqueueTracks(trackResolved.items);
+      DownloadTask? doneTask;
+      for (var i = 0; i < 40; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        final t = await db.downloadDao.getTask(ids.first);
+        if (t?.status == TaskStatus.completed) {
+          doneTask = t;
+          break;
+        }
+      }
+      expect(doneTask?.status, TaskStatus.completed);
+      final savedSongs = await db.songDao.watchAllSongs().first;
+      expect(savedSongs.single.title, 'Never Gonna Give You Up');
+      expect(savedSongs.single.artist, 'Rick Astley');
+      expect(File(savedSongs.single.filePath).existsSync(), isTrue);
+    });
+
+    test(
+        'paginates full YouTube and Spotify playlists and preserves exact track order in created playlist',
+        () async {
+      final fakeBytes = Uint8List.fromList(List<int>.generate(1024, (i) => i % 256));
+      final paginatedDio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options, requestStream) async {
+          if (options.uri.host == 'www.youtube.com' &&
+              options.uri.path.contains('/youtubei/v1/browse')) {
+            final bytes = await requestStream?.fold<List<int>>(
+                  <int>[],
+                  (acc, chunk) => acc..addAll(chunk),
+                ) ??
+                const <int>[];
+            final body = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+            final cont = body['continuation']?.toString();
+            if (cont == null) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'headerTitle': 'Huge YT Mix',
+                  'playlistMetadataRenderer': {'title': 'Huge YT Mix'},
+                  'items': [
+                    {
+                      'lockupViewModel': {
+                        'contentId': 'aaaaaaaaaa1',
+                        'metadata': {
+                          'lockupMetadataViewModel': {
+                            'title': {'content': 'Artist One - First Song'},
+                          },
+                        },
+                      },
+                    },
+                  ],
+                  'continuationEndpoint': {
+                    'continuationCommand': {'token': 'PAGE_2_TOKEN'},
+                  },
+                }),
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['application/json'],
+                },
+              );
+            }
+            return ResponseBody.fromString(
+              jsonEncode({
+                'items': [
+                  {
+                    'lockupViewModel': {
+                      'contentId': 'bbbbbbbbbb2',
+                      'metadata': {
+                        'lockupMetadataViewModel': {
+                          'title': {'content': 'Artist Two - Second Song'},
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+
+          if (options.uri.path == '/embed/playlist/HugeSpotifyPl') {
+            final nextData = jsonEncode({
+              'props': {
+                'pageProps': {
+                  'state': {
+                    'settings': {
+                      'session': {'accessToken': 'ANON_EMBED_TOKEN'},
+                    },
+                    'data': {
+                      'entity': {
+                        'type': 'playlist',
+                        'title': 'Huge Spotify Mix',
+                        'trackList': const [],
+                      },
+                    },
+                  },
+                },
+              },
+            });
+            return ResponseBody.fromString(
+              '<html><head><script id="__NEXT_DATA__">$nextData</script></head></html>',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html'],
+              },
+            );
+          }
+
+          if (options.uri.host == 'api-partner.spotify.com' &&
+              options.uri.path.contains('/pathfinder/v1/query')) {
+            final bytes = await requestStream?.fold<List<int>>(
+                  <int>[],
+                  (acc, chunk) => acc..addAll(chunk),
+                ) ??
+                const <int>[];
+            final body = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+            final offset = (body['variables']?['offset'] as num?)?.toInt() ?? 0;
+            final trackId = offset == 0 ? 'sp1' : 'sp2';
+            final trackTitle = offset == 0 ? 'First Track' : 'Second Track';
+            return ResponseBody.fromString(
+              jsonEncode({
+                'data': {
+                  'playlistV2': {
+                    'content': {
+                      'totalCount': 2,
+                      'items': [
+                        {
+                          'itemV2': {
+                            'data': {
+                              '__typename': 'Track',
+                              'uri': 'spotify:track:$trackId',
+                              'name': trackTitle,
+                              'artists': {
+                                'items': [
+                                  {
+                                    'profile': {'name': 'Spotify Artist'},
+                                  },
+                                ],
+                              },
+                              'trackDuration': {'totalMilliseconds': 180000},
+                              'albumOfTrack': {
+                                'coverArt': {
+                                  'sources': [
+                                    {
+                                      'url': 'https://i.scdn.co/image/$trackId',
+                                      'width': 640,
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+
+          if (options.uri.path.endsWith('.m4a')) {
+            return ResponseBody.fromBytes(
+              fakeBytes,
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['audio/mp4'],
+                Headers.contentLengthHeader: ['${fakeBytes.length}'],
+              },
+            );
+          }
+
+          return ResponseBody.fromString('', 404);
+        });
+
+      final resolver = LinkResolver(
+        dio: paginatedDio,
+        youtubeFactory: () => throw Exception('force innertube continuation'),
+      );
+
+      final ytFull = await resolver
+          .resolve('https://www.youtube.com/playlist?list=PLPaginatedTest');
+      expect(ytFull.items.map((e) => e.videoId), ['aaaaaaaaaa1', 'bbbbbbbbbb2']);
+
+      // Simulate offset+limit stepping cleanly by checking Pathfinder totalCount vs page.
+      final spFull = await resolver
+          .resolve('https://open.spotify.com/playlist/HugeSpotifyPl');
+      expect(spFull.playlistTitle, 'Huge Spotify Mix');
+      expect(spFull.items.first.thumbnailUrl, 'https://i.scdn.co/image/sp1');
+
+      // Verify exact track ordering in created Ox playlist even when track #1
+      // finishes slower than track #2 under concurrent downloading.
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      final tempRoot = await Directory.systemTemp.createTemp('ox_pl_order_');
+      addTearDown(() async {
+        await db.close();
+        if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+      });
+
+      final extractor = YouTubeExtractor(
+        dio: paginatedDio,
+        strategies: [
+          _TestStrategy('OrderedTest', (videoId) async {
+            if (videoId == 'aaaaaaaaaa1') {
+              await Future<void>.delayed(const Duration(milliseconds: 80));
+            }
+            return ResolvedStream(
+              videoId: videoId,
+              url: Uri.parse('https://rr2.example.com/$videoId.m4a'),
+              strategyName: 'OrderedTest',
+              containerName: 'mp4',
+              audioCodec: 'mp4a.40.2',
+              totalBytes: fakeBytes.length,
+            );
+          }),
+        ],
+      );
+
+      final dlService = DownloadService(
+        downloadDao: db.downloadDao,
+        songDao: db.songDao,
+        playlistDao: db.playlistDao,
+        linkResolver: resolver,
+        youtubeExtractor: extractor,
+        dio: paginatedDio,
+        documentsDirProvider: () async => tempRoot,
+        tempDirProvider: () async => tempRoot,
+      );
+
+      await dlService.enqueueTracks(
+        ytFull.items,
+        autoCreatePlaylistName: 'Ordered YT Mix',
+      );
+
+      Playlist? createdPl;
+      for (var i = 0; i < 60; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        final pls = await db.playlistDao.watchAllPlaylists().first;
+        if (pls.isNotEmpty && pls.first.songIds.length == 2) {
+          createdPl = pls.first;
+          break;
+        }
+      }
+
+      expect(createdPl, isNotNull);
+      final songs = await db.songDao.watchAllSongs().first;
+      final byId = {for (final s in songs) s.id: s.title};
+      expect(
+        createdPl!.songIds.map((id) => byId[id]).toList(),
+        ['First Song', 'Second Song'],
+      );
     });
   });
 

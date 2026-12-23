@@ -890,30 +890,47 @@ class YtDlpBinaryStrategy implements ExtractionStrategy {
 /// strategy that succeeded so maintainers know which client layer handles most
 /// real-world traffic.
 class YouTubeExtractor {
-  YouTubeExtractor({
+  factory YouTubeExtractor({
     List<ExtractionStrategy>? strategies,
     Dio? dio,
     YoutubeExplode Function()? youtubeFactory,
-    this.strategyTimeout = const Duration(seconds: 20),
-    this.configUrl = OxConstants.remoteExtractorConfigUrl,
+    Duration strategyTimeout = const Duration(seconds: 20),
+    String configUrl = OxConstants.remoteExtractorConfigUrl,
     Future<Directory> Function()? cacheDirProvider,
-  }) : strategies = strategies ??
-            _buildDefaultStrategies(
-              dio: dio ??
-                  Dio(
-                    BaseOptions(
-                      connectTimeout: const Duration(seconds: 10),
-                      receiveTimeout: const Duration(seconds: 12),
-                    ),
-                  ),
-              youtubeFactory: youtubeFactory ?? YoutubeExplode.new,
-              configUrl: configUrl,
-              cacheDirProvider: cacheDirProvider,
-            );
+  }) {
+    final effectiveDio = dio ??
+        Dio(
+          BaseOptions(
+            connectTimeout: const Duration(seconds: 10),
+            receiveTimeout: const Duration(seconds: 12),
+          ),
+        );
+    final effectiveYtFactory = youtubeFactory ?? YoutubeExplode.new;
+    return YouTubeExtractor._internal(
+      effectiveDio,
+      strategies: strategies ??
+          _buildDefaultStrategies(
+            dio: effectiveDio,
+            youtubeFactory: effectiveYtFactory,
+            configUrl: configUrl,
+            cacheDirProvider: cacheDirProvider,
+          ),
+      strategyTimeout: strategyTimeout,
+      configUrl: configUrl,
+    );
+  }
+
+  YouTubeExtractor._internal(
+    this._dio, {
+    required this.strategies,
+    required this.strategyTimeout,
+    required this.configUrl,
+  });
 
   static const String defaultUnavailableMessage =
       "Couldn't extract audio — this source may be temporarily unavailable";
 
+  final Dio _dio;
   final List<ExtractionStrategy> strategies;
   final Duration strategyTimeout;
   final String configUrl;
@@ -939,6 +956,389 @@ class YouTubeExtractor {
         cacheDirProvider: cacheDirProvider,
       ),
     ];
+  }
+
+  /// Searches YouTube Music (then standard YouTube as fallback) for the best
+  /// matching track IDs for a Spotify track's [title], [artist], and [duration].
+  Future<List<String>> findSpotifyTrackMatches({
+    required String title,
+    required String artist,
+    Duration? duration,
+    int limit = 3,
+  }) async {
+    final cleanTitle = title.trim();
+    final cleanArtist = artist.trim();
+    final query = cleanArtist.isNotEmpty &&
+            cleanArtist.toLowerCase() != 'spotify artist' &&
+            cleanArtist.toLowerCase() != 'unknown artist'
+        ? '$cleanArtist $cleanTitle'
+        : cleanTitle;
+    if (query.isEmpty) return const [];
+
+    final scored = <({String videoId, double score})>[];
+
+    // 1. Primary: YouTube Music WEB_REMIX Songs filter ("EgWKAQIIAWoMEAMQBBAJEAoQBRAV").
+    await _queryYouTubeMusicSearch(
+      query: query,
+      title: cleanTitle,
+      artist: cleanArtist,
+      duration: duration,
+      params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
+      out: scored,
+    );
+
+    // 2. Retry unfiltered YTM search if Songs filter returned nothing.
+    if (scored.isEmpty) {
+      await _queryYouTubeMusicSearch(
+        query: query,
+        title: cleanTitle,
+        artist: cleanArtist,
+        duration: duration,
+        out: scored,
+      );
+    }
+
+    // 3. Fallback: standard YouTube search Innertube JSON.
+    if (scored.isEmpty) {
+      await _queryStandardYouTubeSearch(
+        query: '$query official audio',
+        title: cleanTitle,
+        artist: cleanArtist,
+        duration: duration,
+        out: scored,
+      );
+    }
+
+    if (scored.isEmpty) return const [];
+
+    final bestById = <String, double>{};
+    for (final item in scored) {
+      final prev = bestById[item.videoId];
+      if (prev == null || item.score > prev) {
+        bestById[item.videoId] = item.score;
+      }
+    }
+
+    final ranked = bestById.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return ranked.take(limit).map((e) => e.key).toList();
+  }
+
+  Future<void> _queryYouTubeMusicSearch({
+    required String query,
+    required String title,
+    required String artist,
+    required Duration? duration,
+    String? params,
+    required List<({String videoId, double score})> out,
+  }) async {
+    try {
+      final resp = await _dio.post<dynamic>(
+        'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+        data: {
+          'context': {
+            'client': {
+              'clientName': 'WEB_REMIX',
+              'clientVersion': '1.20260707.12.00',
+              'hl': 'en',
+              'gl': 'US',
+            },
+          },
+          'query': query,
+          'params': ?params,
+        },
+        options: Options(
+          sendTimeout: const Duration(seconds: 6),
+          receiveTimeout: const Duration(seconds: 8),
+          headers: const {
+            'Content-Type': 'application/json',
+            'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Origin': 'https://music.youtube.com',
+            'Referer': 'https://music.youtube.com/',
+          },
+          validateStatus: (s) => s == 200,
+        ),
+      );
+      final map = resp.data is Map<String, dynamic>
+          ? resp.data as Map<String, dynamic>
+          : json.decode(resp.data.toString()) as Map<String, dynamic>;
+
+      _collectYtmItems(
+        map,
+        targetTitle: title,
+        targetArtist: artist,
+        targetDuration: duration,
+        out: out,
+      );
+    } catch (_) {
+      // Fall through cleanly to next search fallback.
+    }
+  }
+
+  Future<void> _queryStandardYouTubeSearch({
+    required String query,
+    required String title,
+    required String artist,
+    required Duration? duration,
+    required List<({String videoId, double score})> out,
+  }) async {
+    try {
+      final resp = await _dio.post<dynamic>(
+        'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+        data: {
+          'context': {
+            'client': {
+              'clientName': 'WEB',
+              'clientVersion': '2.20260708.00.00',
+              'hl': 'en',
+              'gl': 'US',
+            },
+          },
+          'query': query,
+        },
+        options: Options(
+          sendTimeout: const Duration(seconds: 6),
+          receiveTimeout: const Duration(seconds: 8),
+          headers: const {
+            'Content-Type': 'application/json',
+            'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          validateStatus: (s) => s == 200,
+        ),
+      );
+      final map = resp.data is Map<String, dynamic>
+          ? resp.data as Map<String, dynamic>
+          : json.decode(resp.data.toString()) as Map<String, dynamic>;
+
+      _collectStandardSearchItems(
+        map,
+        targetTitle: title,
+        targetArtist: artist,
+        targetDuration: duration,
+        out: out,
+      );
+    } catch (_) {
+      // Leave empty.
+    }
+  }
+
+  static void _collectYtmItems(
+    dynamic node, {
+    required String targetTitle,
+    required String targetArtist,
+    required Duration? targetDuration,
+    required List<({String videoId, double score})> out,
+  }) {
+    if (node is Map) {
+      final renderer = node['musicResponsiveListItemRenderer'];
+      if (renderer is Map) {
+        final itemData = renderer['playlistItemData'];
+        final videoId = itemData is Map ? itemData['videoId']?.toString() : null;
+        if (videoId != null && VideoId.validateVideoId(videoId)) {
+          final flexCols = renderer['flexColumns'];
+          final texts = <String>[];
+          if (flexCols is List) {
+            for (final col in flexCols) {
+              if (col is! Map) continue;
+              final runs =
+                  col['musicResponsiveListItemFlexColumnRenderer']?['text']?['runs'];
+              if (runs is List) {
+                texts.add(runs
+                    .whereType<Map>()
+                    .map((r) => r['text']?.toString() ?? '')
+                    .join());
+              }
+            }
+          }
+          final itemTitle = texts.isNotEmpty ? texts.first : '';
+          final itemMeta = texts.length > 1 ? texts.sublist(1).join(' ') : '';
+          final itemDuration = _parseDurationText(itemMeta);
+          final score = _scoreCandidate(
+            candidateTitle: itemTitle,
+            candidateMeta: itemMeta,
+            candidateDuration: itemDuration,
+            targetTitle: targetTitle,
+            targetArtist: targetArtist,
+            targetDuration: targetDuration,
+            ytmBoost: 15.0,
+          );
+          out.add((videoId: videoId, score: score));
+        }
+      }
+      for (final value in node.values) {
+        _collectYtmItems(
+          value,
+          targetTitle: targetTitle,
+          targetArtist: targetArtist,
+          targetDuration: targetDuration,
+          out: out,
+        );
+      }
+    } else if (node is List) {
+      for (final value in node) {
+        _collectYtmItems(
+          value,
+          targetTitle: targetTitle,
+          targetArtist: targetArtist,
+          targetDuration: targetDuration,
+          out: out,
+        );
+      }
+    }
+  }
+
+  static void _collectStandardSearchItems(
+    dynamic node, {
+    required String targetTitle,
+    required String targetArtist,
+    required Duration? targetDuration,
+    required List<({String videoId, double score})> out,
+  }) {
+    if (node is Map) {
+      final renderer = node['videoRenderer'];
+      if (renderer is Map) {
+        final videoId = renderer['videoId']?.toString();
+        if (videoId != null && VideoId.validateVideoId(videoId)) {
+          final titleRuns = renderer['title']?['runs'];
+          final itemTitle = titleRuns is List
+              ? titleRuns
+                  .whereType<Map>()
+                  .map((r) => r['text']?.toString() ?? '')
+                  .join()
+              : '';
+          final ownerRuns = renderer['ownerText']?['runs'];
+          final channel = ownerRuns is List
+              ? ownerRuns
+                  .whereType<Map>()
+                  .map((r) => r['text']?.toString() ?? '')
+                  .join()
+              : '';
+          final lenText =
+              renderer['lengthText']?['simpleText']?.toString() ?? '';
+          final score = _scoreCandidate(
+            candidateTitle: itemTitle,
+            candidateMeta: channel,
+            candidateDuration: _parseDurationText(lenText),
+            targetTitle: targetTitle,
+            targetArtist: targetArtist,
+            targetDuration: targetDuration,
+          );
+          out.add((videoId: videoId, score: score));
+        }
+      }
+      for (final value in node.values) {
+        _collectStandardSearchItems(
+          value,
+          targetTitle: targetTitle,
+          targetArtist: targetArtist,
+          targetDuration: targetDuration,
+          out: out,
+        );
+      }
+    } else if (node is List) {
+      for (final value in node) {
+        _collectStandardSearchItems(
+          value,
+          targetTitle: targetTitle,
+          targetArtist: targetArtist,
+          targetDuration: targetDuration,
+          out: out,
+        );
+      }
+    }
+  }
+
+  static double _scoreCandidate({
+    required String candidateTitle,
+    required String candidateMeta,
+    required Duration? candidateDuration,
+    required String targetTitle,
+    required String targetArtist,
+    required Duration? targetDuration,
+    double ytmBoost = 0.0,
+  }) {
+    final normTargetTitle = _normalizeWords(targetTitle);
+    final normCandTitle = _normalizeWords(candidateTitle);
+    final normTargetArtist = _normalizeWords(targetArtist);
+    final normCandAll = '$normCandTitle ${_normalizeWords(candidateMeta)}';
+
+    var score = ytmBoost;
+    if (normCandTitle == normTargetTitle) {
+      score += 60;
+    } else if (normCandTitle.contains(normTargetTitle) ||
+        normTargetTitle.contains(normCandTitle)) {
+      score += 35;
+    }
+
+    if (normTargetArtist.isNotEmpty) {
+      final artistTokens =
+          normTargetArtist.split(' ').where((t) => t.length >= 2).toList();
+      if (artistTokens.isNotEmpty) {
+        final matched =
+            artistTokens.where((t) => normCandAll.contains(t)).length;
+        score += (matched / artistTokens.length) * 35;
+      }
+    }
+
+    if (targetDuration != null &&
+        targetDuration > Duration.zero &&
+        candidateDuration != null &&
+        candidateDuration > Duration.zero) {
+      final diffSec =
+          (targetDuration.inSeconds - candidateDuration.inSeconds).abs();
+      if (diffSec <= 3) {
+        score += 25;
+      } else if (diffSec <= 10) {
+        score += 12;
+      } else if (diffSec > 45) {
+        score -= 40;
+      }
+    }
+
+    // Penalize unofficial variants unless requested by the Spotify track title.
+    const variantTags = [
+      'karaoke',
+      'instrumental',
+      'slowed',
+      'reverb',
+      'nightcore',
+      'remix',
+      'cover',
+      'live',
+      'sped up',
+      'ringtone',
+      '8d',
+    ];
+    for (final tag in variantTags) {
+      if (normCandTitle.contains(tag) && !normTargetTitle.contains(tag)) {
+        score -= 30;
+      }
+    }
+    return score;
+  }
+
+  static String _normalizeWords(String raw) => raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+
+  static Duration? _parseDurationText(String text) {
+    final matches = RegExp(r'\b(\d{1,2}:)?\d{1,2}:\d{2}\b').allMatches(text);
+    for (final match in matches) {
+      final parts =
+          match.group(0)!.split(':').map((e) => int.tryParse(e) ?? -1).toList();
+      if (parts.any((v) => v < 0)) continue;
+      if (parts.length == 2) {
+        return Duration(minutes: parts[0], seconds: parts[1]);
+      }
+      if (parts.length == 3) {
+        return Duration(hours: parts[0], minutes: parts[1], seconds: parts[2]);
+      }
+    }
+    return null;
   }
 
   /// Resolves the first working stream across [strategies].

@@ -138,6 +138,7 @@ class DownloadService {
       );
       await downloadDao.upsertTask(task);
       if (batch != null) {
+        batch.orderedTaskIds.add(taskId);
         _batchesByTaskId[taskId] = batch;
       }
       _pendingQueue.add(_QueuedJob(taskId: taskId, meta: meta));
@@ -168,6 +169,29 @@ class DownloadService {
       ),
     );
 
+    final uri = LinkResolver.normalizeUri(existing.sourceUrl);
+    final cls = uri != null ? LinkResolver.classifyUri(uri) : null;
+    if (cls != null && cls.source == LinkSource.spotify && cls.isPlaylist) {
+      // Preserve individual track metadata when retrying a Spotify playlist item
+      // that lacked an individual track URI.
+      _pendingQueue.add(
+        _QueuedJob(
+          taskId: taskId,
+          meta: ResolvedTrackMeta(
+            id: taskId,
+            sourceUrl: existing.sourceUrl,
+            title: existing.title,
+            artist: existing.artist ?? 'Spotify Artist',
+            source: LinkSource.spotify,
+            duration: existing.duration,
+            thumbnailUrl: existing.thumbnailUrl,
+          ),
+        ),
+      );
+      _pumpQueue();
+      return;
+    }
+
     final resolved = await linkResolver.resolve(existing.sourceUrl);
     if (!resolved.isSupported) {
       await downloadDao.markFailed(
@@ -177,7 +201,10 @@ class DownloadService {
       return;
     }
 
-    final meta = resolved.items.first;
+    final matching = resolved.items.where(
+      (item) => item.title.toLowerCase() == existing.title.toLowerCase(),
+    );
+    final meta = matching.isNotEmpty ? matching.first : resolved.items.first;
     _pendingQueue.add(_QueuedJob(taskId: taskId, meta: meta));
     _pumpQueue();
   }
@@ -216,7 +243,7 @@ class DownloadService {
       if (!await artDir.exists()) await artDir.create(recursive: true);
 
       late final File finalAudioFile;
-      if (meta.source == LinkSource.youtube) {
+      if (meta.source == LinkSource.youtube || meta.source == LinkSource.spotify) {
         finalAudioFile = await _downloadYouTubeAudio(
           taskId: taskId,
           meta: meta,
@@ -309,17 +336,66 @@ class DownloadService {
     required Directory audioDir,
     required CancelToken cancelToken,
   }) async {
-    final parsedUri = Uri.tryParse(meta.sourceUrl);
-    final rawVideoId = meta.videoId ??
-        (parsedUri != null
-            ? LinkResolver.extractYouTubeVideoId(parsedUri)
-            : null) ??
-        VideoId.parseVideoId(meta.sourceUrl) ??
-        meta.sourceUrl;
-
     final safeName = _sanitizeFileName(meta.title);
     final shortId = taskId.substring(0, 6);
     final finalFile = File(p.join(audioDir.path, '${safeName}_$shortId.m4a'));
+
+    final List<String> candidateVideoIds;
+    if (meta.source == LinkSource.spotify &&
+        (meta.videoId == null || meta.videoId!.trim().isEmpty)) {
+      candidateVideoIds = await _youtubeExtractor.findSpotifyTrackMatches(
+        title: meta.title,
+        artist: meta.artist,
+        duration: meta.duration,
+      );
+      if (candidateVideoIds.isEmpty) {
+        throw const _UnsupportedSourceException(
+          'Could not find an audio match for this Spotify track.',
+        );
+      }
+    } else {
+      final parsedUri = Uri.tryParse(meta.sourceUrl);
+      final rawVideoId = meta.videoId ??
+          (parsedUri != null
+              ? LinkResolver.extractYouTubeVideoId(parsedUri)
+              : null) ??
+          VideoId.parseVideoId(meta.sourceUrl) ??
+          meta.sourceUrl;
+      candidateVideoIds = [rawVideoId];
+    }
+
+    ExtractionFailedException? lastExtractionFailure;
+    for (final rawVideoId in candidateVideoIds.take(2)) {
+      try {
+        return await _extractAndDownloadVideoId(
+          taskId: taskId,
+          rawVideoId: rawVideoId,
+          safeName: safeName,
+          shortId: shortId,
+          finalFile: finalFile,
+          tempDir: tempDir,
+          audioDir: audioDir,
+          cancelToken: cancelToken,
+        );
+      } on ExtractionFailedException catch (e) {
+        lastExtractionFailure = e;
+      }
+    }
+
+    throw lastExtractionFailure ??
+        ExtractionFailedException(YouTubeExtractor.defaultUnavailableMessage);
+  }
+
+  Future<File> _extractAndDownloadVideoId({
+    required String taskId,
+    required String rawVideoId,
+    required String safeName,
+    required String shortId,
+    required File finalFile,
+    required Directory tempDir,
+    required Directory audioDir,
+    required CancelToken cancelToken,
+  }) async {
     var attemptIndex = 0;
 
     return _youtubeExtractor.extractAndConsume<File>(
@@ -801,20 +877,38 @@ class DownloadService {
     String taskId, {
     required String? createdSongId,
   }) async {
-    final batch = _batchesByTaskId.remove(taskId);
+    final batch = _batchesByTaskId[taskId];
     if (batch == null) return;
+
+    final alreadyAccounted = batch.settledTaskIds.add(taskId);
     if (createdSongId != null) {
-      batch.completedSongIds.add(createdSongId);
+      _batchesByTaskId.remove(taskId);
+      batch.songIdByTaskId[taskId] = createdSongId;
+      if (batch.createdPlaylistId != null) {
+        await playlistDao.addSongToPlaylist(
+          batch.createdPlaylistId!,
+          createdSongId,
+        );
+      }
     }
-    batch.remainingCount -= 1;
+
+    if (alreadyAccounted) {
+      batch.remainingCount -= 1;
+    }
+
     if (batch.remainingCount <= 0 &&
-        !batch.created &&
-        batch.completedSongIds.isNotEmpty) {
-      batch.created = true;
-      await playlistDao.createPlaylist(
-        batch.playlistName,
-        initialSongIds: batch.completedSongIds,
-      );
+        batch.createdPlaylistId == null &&
+        batch.songIdByTaskId.isNotEmpty) {
+      final orderedSongIds = <String>[
+        for (final tid in batch.orderedTaskIds) ?batch.songIdByTaskId[tid],
+      ];
+      if (orderedSongIds.isNotEmpty) {
+        final created = await playlistDao.createPlaylist(
+          batch.playlistName,
+          initialSongIds: orderedSongIds,
+        );
+        batch.createdPlaylistId = created.id;
+      }
     }
   }
 
@@ -914,8 +1008,10 @@ class _PlaylistBatch {
 
   final String playlistName;
   int remainingCount;
-  bool created = false;
-  final List<String> completedSongIds = [];
+  String? createdPlaylistId;
+  final List<String> orderedTaskIds = [];
+  final Set<String> settledTaskIds = {};
+  final Map<String, String> songIdByTaskId = {};
 }
 
 class _CancelledException implements Exception {

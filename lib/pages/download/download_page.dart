@@ -133,7 +133,7 @@ class _DownloadPageState extends ConsumerState<DownloadPage> {
             onSubmitted: (_) => _resolveUrl(),
             onChanged: (_) => setState(() {}),
             decoration: InputDecoration(
-              hintText: 'Paste a song or playlist link',
+              hintText: 'Paste a YouTube, Spotify, or song link',
               suffixIcon: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -190,9 +190,9 @@ class _DownloadPageState extends ConsumerState<DownloadPage> {
           // Active downloads.
           if (activeTasks.isNotEmpty) ...[
             const SizedBox(height: 28),
-            const Text(
-              'Active Downloads',
-              style: TextStyle(
+            Text(
+              'Active Downloads (${activeTasks.length})',
+              style: const TextStyle(
                 color: OxColors.textPrimary,
                 fontSize: 18,
                 fontWeight: FontWeight.w600,
@@ -208,9 +208,9 @@ class _DownloadPageState extends ConsumerState<DownloadPage> {
             const SizedBox(height: 28),
             Row(
               children: [
-                const Text(
-                  'History',
-                  style: TextStyle(
+                Text(
+                  'History (${historyTasks.length})',
+                  style: const TextStyle(
                     color: OxColors.textPrimary,
                     fontSize: 18,
                     fontWeight: FontWeight.w600,

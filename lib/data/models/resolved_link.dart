@@ -2,7 +2,7 @@ import 'package:flutter/foundation.dart';
 
 enum ResolvedLinkType { single, playlist, unsupported }
 
-enum LinkSource { youtube, direct, generic }
+enum LinkSource { youtube, spotify, direct, generic }
 
 @immutable
 class ResolvedTrackMeta {
