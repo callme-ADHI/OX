@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/constants/ox_constants.dart';
 import '../../core/providers/providers.dart';
 import '../../core/theme/ox_theme.dart';
+import '../../data/models/app_profile.dart';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -35,6 +36,62 @@ class SettingsPage extends ConsumerWidget {
           ),
           const SizedBox(height: 24),
 
+          const _SectionHeader('NAVIGATION BAR'),
+          const SizedBox(height: 10),
+          Material(
+            color: OxColors.surface,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                for (final style in OxNavStyle.values) ...[
+                  if (style != OxNavStyle.values.first)
+                    const Divider(height: 1),
+                  ListTile(
+                    key: ValueKey('settings_nav_${style.storageKey}'),
+                    leading: Icon(
+                      style == OxNavStyle.normal
+                          ? Icons.view_agenda_outlined
+                          : Icons.track_changes_rounded,
+                      color: profile.navStyle == style
+                          ? OxColors.accent
+                          : OxColors.textSecondary,
+                    ),
+                    title: Text(
+                      style.label,
+                      style: const TextStyle(
+                        color: OxColors.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    subtitle: Text(
+                      style == OxNavStyle.normal
+                          ? 'Classic bottom tab bar (default)'
+                          : 'Hold bottom edge and drag along radial arc',
+                      style: const TextStyle(
+                        color: OxColors.textSecondary,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    trailing: Icon(
+                      profile.navStyle == style
+                          ? Icons.radio_button_checked_rounded
+                          : Icons.radio_button_off_rounded,
+                      color: profile.navStyle == style
+                          ? OxColors.accent
+                          : OxColors.textMuted,
+                    ),
+                    onTap: () {
+                      ref.read(profileProvider.notifier).setNavStyle(style);
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 28),
           const _SectionHeader('TACTILE & NAVIGATION'),
           const SizedBox(height: 10),
           Material(

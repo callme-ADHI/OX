@@ -234,6 +234,7 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
       SELECT p.id AS p_id,
              p.name AS p_name,
              p.custom_cover_path AS p_cover,
+             p.shuffle_enabled AS p_shuffle,
              p.created_at AS p_created,
              pt.song_id AS pt_song_id
       FROM playlists p
@@ -253,6 +254,7 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
             id: pid,
             name: row.read<String>('p_name'),
             customCoverPath: row.readNullable<String>('p_cover'),
+            shuffleEnabled: row.read<bool>('p_shuffle'),
             createdAt: row.read<DateTime>('p_created'),
           ),
         );
@@ -512,6 +514,11 @@ class PlaylistDao extends DatabaseAccessor<OxDatabase> with _$PlaylistDaoMixin {
       }
     });
   }
+
+  Future<void> setPlaylistShuffle(String id, bool enabled) async {
+    await (update(playlists)..where((t) => t.id.equals(id)))
+        .write(PlaylistsCompanion(shuffleEnabled: Value(enabled)));
+  }
 }
 
 class _PlaylistAccumulator {
@@ -519,12 +526,14 @@ class _PlaylistAccumulator {
     required this.id,
     required this.name,
     required this.customCoverPath,
+    required this.shuffleEnabled,
     required this.createdAt,
   });
 
   final String id;
   final String name;
   final String? customCoverPath;
+  final bool shuffleEnabled;
   final DateTime createdAt;
   final List<String> songIds = [];
 
@@ -534,6 +543,7 @@ class _PlaylistAccumulator {
         songIds: List<String>.unmodifiable(songIds),
         createdAt: createdAt,
         customCoverPath: customCoverPath,
+        shuffleEnabled: shuffleEnabled,
       );
 }
 
@@ -694,32 +704,33 @@ class ProfileDao extends DatabaseAccessor<OxDatabase> with _$ProfileDaoMixin {
     );
   }
 
+  AppProfile _mapProfile(AppSettingRow? row) {
+    if (row == null) return const AppProfile();
+    return AppProfile(
+      hapticsEnabled: row.hapticsEnabled,
+      radialSoundEnabled: row.radialSoundEnabled,
+      navStyle: OxNavStyle.fromStorage(row.navStyle),
+      allSongsShuffle: row.allSongsShuffle,
+      lastPlayedSongId: row.lastPlayedSongId,
+      lastPlayedPosition: Duration(milliseconds: row.lastPlayedPositionMs),
+      lastContextId: row.lastContextId,
+      lastContextTitle: row.lastContextTitle,
+      lastQueueJson: row.lastQueueJson,
+    );
+  }
+
   Stream<AppProfile> watchProfile() async* {
     await _ensureRow();
     yield* (select(appSettings)..where((t) => t.id.equals(1)))
         .watchSingleOrNull()
-        .map((row) {
-      if (row == null) return const AppProfile();
-      return AppProfile(
-        hapticsEnabled: row.hapticsEnabled,
-        radialSoundEnabled: row.radialSoundEnabled,
-        lastPlayedSongId: row.lastPlayedSongId,
-        lastPlayedPosition: Duration(milliseconds: row.lastPlayedPositionMs),
-      );
-    });
+        .map(_mapProfile);
   }
 
   Future<AppProfile> getProfile() async {
     await _ensureRow();
     final row = await (select(appSettings)..where((t) => t.id.equals(1)))
         .getSingleOrNull();
-    if (row == null) return const AppProfile();
-    return AppProfile(
-      hapticsEnabled: row.hapticsEnabled,
-      radialSoundEnabled: row.radialSoundEnabled,
-      lastPlayedSongId: row.lastPlayedSongId,
-      lastPlayedPosition: Duration(milliseconds: row.lastPlayedPositionMs),
-    );
+    return _mapProfile(row);
   }
 
   Future<void> setHapticsEnabled(bool enabled) async {
@@ -736,12 +747,38 @@ class ProfileDao extends DatabaseAccessor<OxDatabase> with _$ProfileDaoMixin {
     );
   }
 
-  Future<void> saveLastPlayed(String? songId, Duration position) async {
+  Future<void> setNavStyle(OxNavStyle style) async {
+    await _ensureRow();
+    await (update(appSettings)..where((t) => t.id.equals(1))).write(
+      AppSettingsCompanion(navStyle: Value(style.storageKey)),
+    );
+  }
+
+  Future<void> setAllSongsShuffle(bool enabled) async {
+    await _ensureRow();
+    await (update(appSettings)..where((t) => t.id.equals(1))).write(
+      AppSettingsCompanion(allSongsShuffle: Value(enabled)),
+    );
+  }
+
+  Future<void> saveLastPlayed(
+    String? songId,
+    Duration position, {
+    String? contextId,
+    String? contextTitle,
+    String? queueJson,
+  }) async {
     await _ensureRow();
     await (update(appSettings)..where((t) => t.id.equals(1))).write(
       AppSettingsCompanion(
         lastPlayedSongId: Value(songId),
         lastPlayedPositionMs: Value(position.inMilliseconds),
+        lastContextId:
+            contextId == null ? const Value.absent() : Value(contextId),
+        lastContextTitle:
+            contextTitle == null ? const Value.absent() : Value(contextTitle),
+        lastQueueJson:
+            queueJson == null ? const Value.absent() : Value(queueJson),
       ),
     );
   }

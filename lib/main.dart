@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/constants/ox_constants.dart';
 import 'core/providers/providers.dart';
 import 'core/theme/ox_theme.dart';
+import 'data/models/app_profile.dart';
 import 'pages/all_mp3/all_mp3_page.dart';
 import 'pages/all_songs/all_songs_page.dart';
 import 'pages/download/download_page.dart';
@@ -12,6 +13,7 @@ import 'pages/play/play_page.dart';
 import 'pages/playlists/playlists_page.dart';
 import 'pages/settings/settings_page.dart';
 import 'widgets/mini_player.dart';
+import 'widgets/ox_bottom_nav_bar.dart';
 import 'widgets/radial_nav_overlay.dart';
 import 'widgets/splash/ox_splash.dart';
 
@@ -116,10 +118,12 @@ class _OxRootShellState extends ConsumerState<OxRootShell>
   @override
   Widget build(BuildContext context) {
     final pageIndex = ref.watch(pageIndexProvider);
+    final navStyle = ref.watch(profileProvider.select((p) => p.navStyle));
     final allSongsMultiSelectActive =
         ref.watch(allSongsMultiSelectActiveProvider);
     final hideMiniForSelection =
         pageIndex == OxConstants.pageAllSongs && allSongsMultiSelectActive;
+    final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 40;
     // Keep PlayerService alive from root build.
     ref.watch(playerServiceProvider);
 
@@ -147,7 +151,15 @@ class _OxRootShellState extends ConsumerState<OxRootShell>
             ),
             if (!_playRouteOpen && !hideMiniForSelection)
               MiniPlayer(onOpenPlay: _openPlayPage),
-            const RadialNavOverlay(),
+            if (navStyle == OxNavStyle.normal && !keyboardVisible)
+              const Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: OxBottomNavBar(),
+              )
+            else if (navStyle == OxNavStyle.radial)
+              const RadialNavOverlay(),
             Positioned.fill(
               child: IgnorePointer(
                 ignoring: !_splashVisible,

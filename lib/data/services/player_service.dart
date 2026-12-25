@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -49,6 +50,8 @@ class OxPlaybackSnapshot {
     this.duration = Duration.zero,
     this.shuffleEnabled = false,
     this.repeatMode = OxRepeatMode.off,
+    this.contextId,
+    this.contextTitle,
     this.sleepTimerRemaining,
     this.sleepAfterCurrentTrack = false,
   });
@@ -61,6 +64,8 @@ class OxPlaybackSnapshot {
   final Duration duration;
   final bool shuffleEnabled;
   final OxRepeatMode repeatMode;
+  final String? contextId;
+  final String? contextTitle;
   final Duration? sleepTimerRemaining;
   final bool sleepAfterCurrentTrack;
 
@@ -102,6 +107,9 @@ class OxPlaybackSnapshot {
     Duration? duration,
     bool? shuffleEnabled,
     OxRepeatMode? repeatMode,
+    String? contextId,
+    bool clearContext = false,
+    String? contextTitle,
     Duration? sleepTimerRemaining,
     bool clearSleepTimer = false,
     bool? sleepAfterCurrentTrack,
@@ -115,6 +123,8 @@ class OxPlaybackSnapshot {
       duration: duration ?? this.duration,
       shuffleEnabled: shuffleEnabled ?? this.shuffleEnabled,
       repeatMode: repeatMode ?? this.repeatMode,
+      contextId: clearContext ? null : (contextId ?? this.contextId),
+      contextTitle: clearContext ? null : (contextTitle ?? this.contextTitle),
       sleepTimerRemaining: clearSleepTimer
           ? null
           : (sleepTimerRemaining ?? this.sleepTimerRemaining),
@@ -172,6 +182,8 @@ class PlayerService extends ChangeNotifier {
   bool _initialized = false;
   bool _disposed = false;
   int _activeSeekDepth = 0;
+  int _loadGeneration = 0;
+  bool _pausedByInterruption = false;
 
   // Listen-time accounting for >30% play-count threshold.
   String? _trackedSongId;
@@ -192,6 +204,34 @@ class PlayerService extends ChangeNotifier {
         _subs.add(
           session.becomingNoisyEventStream.listen((_) {
             pause();
+          }),
+        );
+        _subs.add(
+          session.interruptionEventStream.listen((event) {
+            if (event.begin) {
+              switch (event.type) {
+                case AudioInterruptionType.duck:
+                  _player?.setVolume(0.28);
+                case AudioInterruptionType.pause:
+                case AudioInterruptionType.unknown:
+                  if (_snapshot.isPlaying) {
+                    _pausedByInterruption = true;
+                    unawaited(pause());
+                  }
+              }
+            } else {
+              switch (event.type) {
+                case AudioInterruptionType.duck:
+                  _player?.setVolume(1.0);
+                case AudioInterruptionType.pause:
+                  if (_pausedByInterruption) {
+                    _pausedByInterruption = false;
+                    unawaited(play());
+                  }
+                case AudioInterruptionType.unknown:
+                  _pausedByInterruption = false;
+              }
+            }
           }),
         );
       } catch (_) {
@@ -218,6 +258,21 @@ class PlayerService extends ChangeNotifier {
       _subs.add(_player.processingStateStream.listen(_handleProcessingState));
       _subs.add(_player.positionStream.listen(_handlePositionUpdate));
       _subs.add(_player.durationStream.listen(_handleDurationUpdate));
+      _subs.add(
+        _player.playbackEventStream.listen(
+          (_) {},
+          onError: (Object _, StackTrace _) {
+            if (_snapshot.isPlaying) {
+              _snapshot = _snapshot.copyWith(
+                isPlaying: false,
+                isBuffering: false,
+              );
+              _syncSystemMedia();
+              notifyListeners();
+            }
+          },
+        ),
+      );
     }
 
     await _restoreLastStopped();
@@ -226,24 +281,116 @@ class PlayerService extends ChangeNotifier {
   Future<void> _restoreLastStopped() async {
     try {
       final profile = await profileDao.getProfile();
-      final lastId = profile.lastPlayedSongId;
-      if (lastId == null) return;
-      final song = await songDao.getSongById(lastId);
-      if (song == null) return;
+      List<OxQueueEntry> restoredEntries = const [];
+      List<Song> restoredOrig = const [];
+      var restoredIndex = 0;
+      var restoredShuffle = false;
+      var restoredRepeat = OxRepeatMode.off;
 
-      _originalQueue = [song];
+      if (profile.lastQueueJson != null && profile.lastQueueJson!.isNotEmpty) {
+        try {
+          final raw =
+              jsonDecode(profile.lastQueueJson!) as Map<String, dynamic>;
+          final entryMaps =
+              (raw['entries'] as List<dynamic>? ?? const <dynamic>[])
+                  .whereType<Map<String, dynamic>>()
+                  .toList();
+          final origIds =
+              (raw['originalIds'] as List<dynamic>? ?? const <dynamic>[])
+                  .whereType<String>()
+                  .toList();
+
+          final neededIds = <String>{
+            for (final e in entryMaps)
+              if (e['id'] is String) e['id'] as String,
+            ...origIds,
+          };
+
+          final songsById = <String, Song>{};
+          for (final id in neededIds) {
+            final fetched = await songDao.getSongById(id);
+            if (fetched != null) {
+              songsById[id] = fetched;
+            }
+          }
+
+          restoredEntries = entryMaps
+              .map((e) {
+                final s = songsById[e['id']];
+                if (s == null) return null;
+                return _wrapEntry(
+                  s,
+                  isUserQueued: e['q'] == true,
+                );
+              })
+              .whereType<OxQueueEntry>()
+              .toList();
+
+          restoredOrig = origIds
+              .map((id) => songsById[id])
+              .whereType<Song>()
+              .toList();
+
+          final savedIdx = raw['currentIndex'] is int
+              ? raw['currentIndex'] as int
+              : 0;
+          if (restoredEntries.isNotEmpty) {
+            restoredIndex = savedIdx.clamp(0, restoredEntries.length - 1);
+            if (profile.lastPlayedSongId != null &&
+                restoredEntries[restoredIndex].song.id !=
+                    profile.lastPlayedSongId) {
+              final exactIdx = restoredEntries.indexWhere(
+                (e) => e.song.id == profile.lastPlayedSongId,
+              );
+              if (exactIdx >= 0) {
+                restoredIndex = exactIdx;
+              }
+            }
+          }
+
+          restoredShuffle = raw['shuffle'] == true;
+          final repeatName = raw['repeat'] as String?;
+          restoredRepeat = OxRepeatMode.values.firstWhere(
+            (r) => r.name == repeatName,
+            orElse: () => OxRepeatMode.off,
+          );
+        } catch (_) {
+          restoredEntries = const [];
+        }
+      }
+
+      if (restoredEntries.isEmpty) {
+        final lastId = profile.lastPlayedSongId;
+        if (lastId == null) return;
+        final song = await songDao.getSongById(lastId);
+        if (song == null) return;
+        restoredEntries = [_wrapEntry(song)];
+        restoredOrig = [song];
+        restoredIndex = 0;
+      }
+
+      final activeSong = restoredEntries[restoredIndex].song;
+      _originalQueue = List<Song>.unmodifiable(
+        restoredOrig.isNotEmpty
+            ? restoredOrig
+            : restoredEntries.map((e) => e.song),
+      );
       _snapshot = _snapshot.copyWith(
-        entries: [_wrapEntry(song)],
-        currentIndex: 0,
+        entries: List<OxQueueEntry>.unmodifiable(restoredEntries),
+        currentIndex: restoredIndex,
         position: profile.lastPlayedPosition,
-        duration: song.duration,
+        duration: activeSong.duration,
+        shuffleEnabled: restoredShuffle,
+        repeatMode: restoredRepeat,
+        contextId: profile.lastContextId,
+        contextTitle: profile.lastContextTitle,
         isPlaying: false,
       );
-      _resetPlayTracking(song);
+      _resetPlayTracking(activeSong);
       _syncSystemMedia();
       notifyListeners();
 
-      final file = await _resolveUriOrNull(song.filePath);
+      final file = await _resolveUriOrNull(activeSong.filePath);
       if (file != null && _player != null) {
         try {
           await _player.setAudioSource(
@@ -269,6 +416,8 @@ class PlayerService extends ChangeNotifier {
     List<Song> songs, {
     int? initialIndex,
     bool shuffle = false,
+    String? contextId,
+    String? contextTitle,
   }) async {
     if (songs.isEmpty) return;
     await _commitPlaySessionIfNeeded();
@@ -299,6 +448,9 @@ class PlayerService extends ChangeNotifier {
       entries: activeEntries,
       currentIndex: targetIndex,
       shuffleEnabled: shuffle,
+      contextId: contextId,
+      contextTitle: contextTitle,
+      clearContext: contextId == null && contextTitle == null,
       position: Duration.zero,
     );
     notifyListeners();
@@ -306,11 +458,25 @@ class PlayerService extends ChangeNotifier {
     await _loadAndPlayIndex(targetIndex);
   }
 
-  Future<void> playSingleSong(Song song) async {
-    await playSongList([song], initialIndex: 0);
+  Future<void> playSingleSong(
+    Song song, {
+    String? contextId,
+    String? contextTitle,
+  }) async {
+    await playSongList(
+      [song],
+      initialIndex: 0,
+      contextId: contextId,
+      contextTitle: contextTitle,
+    );
   }
 
-  bool _isSameContext(List<Song> songs) {
+  bool _isSameContext(List<Song> songs, {String? contextId}) {
+    if (contextId != null &&
+        _snapshot.contextId != null &&
+        _snapshot.contextId != contextId) {
+      return false;
+    }
     if (_originalQueue.length != songs.length || songs.isEmpty) return false;
     final origIds = _originalQueue.map((s) => s.id).toSet();
     final targetIds = songs.map((s) => s.id).toSet();
@@ -320,17 +486,23 @@ class PlayerService extends ChangeNotifier {
   /// Toggles shuffle cleanly: if shuffle is already on, restores normal order;
   /// if off and playback is already in [songs]'s context, shuffles in-place;
   /// otherwise starts playing [songs] from a random track in shuffled order.
-  Future<void> toggleOrStartShuffle(List<Song> songs) async {
+  Future<void> toggleOrStartShuffle(
+    List<Song> songs, {
+    String? contextId,
+    String? contextTitle,
+  }) async {
     if (songs.isEmpty) return;
-    if (_snapshot.shuffleEnabled) {
+    if (_isSameContext(songs, contextId: contextId) &&
+        _snapshot.currentSong != null) {
       toggleShuffle();
       return;
     }
-    if (_isSameContext(songs) && _snapshot.currentSong != null) {
-      toggleShuffle();
-      return;
-    }
-    await playSongList(songs, shuffle: true);
+    await playSongList(
+      songs,
+      shuffle: true,
+      contextId: contextId,
+      contextTitle: contextTitle,
+    );
   }
 
   Future<void> _seedQueueFromIdle(List<OxQueueEntry> seeded) async {
@@ -383,6 +555,7 @@ class PlayerService extends ChangeNotifier {
     );
     _syncSystemMedia();
     notifyListeners();
+    unawaited(_persistPositionNow());
   }
 
   /// Appends [songs] at the end of the user-queued Up Next block — after any
@@ -409,6 +582,7 @@ class PlayerService extends ChangeNotifier {
     );
     _syncSystemMedia();
     notifyListeners();
+    unawaited(_persistPositionNow());
   }
 
   /// Drag-and-drop queue reordering that keeps playback centered on the
@@ -458,6 +632,7 @@ class PlayerService extends ChangeNotifier {
     );
     _syncSystemMedia();
     notifyListeners();
+    unawaited(_persistPositionNow());
   }
 
   Future<void> removeQueueEntryAt(int index) async {
@@ -529,8 +704,10 @@ class PlayerService extends ChangeNotifier {
     Duration initialPosition = Duration.zero,
   }) async {
     if (index < 0 || index >= _snapshot.entries.length) return;
+    final gen = ++_loadGeneration;
     final song = _snapshot.entries[index].song;
 
+    _pausedByInterruption = false;
     _resetPlayTracking(song);
     _snapshot = _snapshot.copyWith(
       currentIndex: index,
@@ -540,27 +717,42 @@ class PlayerService extends ChangeNotifier {
     _syncSystemMedia();
     notifyListeners();
 
-    await profileDao.saveLastPlayed(song.id, initialPosition);
+    await _persistPositionNow();
+    if (gen != _loadGeneration || _disposed) return;
 
     final uri = await _resolveUriOrNull(song.filePath);
-    if (uri != null && _player != null) {
-      if (uri.scheme == 'file' && !await File.fromUri(uri).exists()) {
-        return;
+    if (gen != _loadGeneration || _disposed) return;
+    if (uri == null || _player == null) {
+      return;
+    }
+
+    if (uri.scheme == 'file' && !await File.fromUri(uri).exists()) {
+      _snapshot = _snapshot.copyWith(isPlaying: false, isBuffering: false);
+      _syncSystemMedia();
+      notifyListeners();
+      return;
+    }
+    if (gen != _loadGeneration || _disposed) return;
+
+    try {
+      final loadedDuration = await _player.setAudioSource(
+        AudioSource.uri(uri),
+        initialPosition: initialPosition,
+      );
+      if (gen != _loadGeneration || _disposed) return;
+      if (loadedDuration != null && loadedDuration > Duration.zero) {
+        _trackedDuration = loadedDuration;
+        _snapshot = _snapshot.copyWith(duration: loadedDuration);
+        _persistDiscoveredDuration(song, loadedDuration);
+        notifyListeners();
       }
-      try {
-        final loadedDuration = await _player.setAudioSource(
-          AudioSource.uri(uri),
-          initialPosition: initialPosition,
-        );
-        if (loadedDuration != null && loadedDuration > Duration.zero) {
-          _trackedDuration = loadedDuration;
-          _snapshot = _snapshot.copyWith(duration: loadedDuration);
-          _persistDiscoveredDuration(song, loadedDuration);
-          notifyListeners();
-        }
-        await _player.play();
-      } catch (_) {
-        // Keep UI responsive even if local file is unreadable or test stubbed.
+      await _player.setVolume(1.0);
+      await _player.play();
+    } catch (_) {
+      if (gen == _loadGeneration && !_disposed) {
+        _snapshot = _snapshot.copyWith(isPlaying: false, isBuffering: false);
+        _syncSystemMedia();
+        notifyListeners();
       }
     }
   }
@@ -648,12 +840,14 @@ class PlayerService extends ChangeNotifier {
 
   Future<void> play() async {
     if (_snapshot.currentSong == null) return;
+    _pausedByInterruption = false;
     if (_player == null) {
       _snapshot = _snapshot.copyWith(isPlaying: true);
       notifyListeners();
       return;
     }
-    if (_player.audioSource == null) {
+    if (_player.audioSource == null ||
+        _player.processingState == ProcessingState.idle) {
       await _loadAndPlayIndex(
         _snapshot.currentIndex,
         initialPosition: _snapshot.position,
@@ -661,8 +855,15 @@ class PlayerService extends ChangeNotifier {
       return;
     }
     try {
+      if (_player.processingState == ProcessingState.completed) {
+        await _player.seek(Duration.zero);
+      }
+      await _player.setVolume(1.0);
       await _player.play();
-    } catch (_) {}
+    } catch (_) {
+      _snapshot = _snapshot.copyWith(isPlaying: _player.playing);
+      notifyListeners();
+    }
   }
 
   Future<void> pause() async {
@@ -978,6 +1179,7 @@ class PlayerService extends ChangeNotifier {
     _snapshot = _snapshot.copyWith(repeatMode: nextMode);
     _syncSystemMedia();
     notifyListeners();
+    unawaited(_persistPositionNow());
   }
 
   void _handlePlayingChanged(bool playing) {
@@ -1121,7 +1323,22 @@ class PlayerService extends ChangeNotifier {
   Future<void> _persistPositionNow() async {
     final song = _snapshot.currentSong;
     if (song == null) return;
-    await profileDao.saveLastPlayed(song.id, _snapshot.position);
+    final encodedQueue = jsonEncode({
+      'entries': _snapshot.entries
+          .map((e) => {'id': e.song.id, 'q': e.isUserQueued})
+          .toList(),
+      'originalIds': _originalQueue.map((s) => s.id).toList(),
+      'currentIndex': _snapshot.currentIndex,
+      'shuffle': _snapshot.shuffleEnabled,
+      'repeat': _snapshot.repeatMode.name,
+    });
+    await profileDao.saveLastPlayed(
+      song.id,
+      _snapshot.position,
+      contextId: _snapshot.contextId ?? '',
+      contextTitle: _snapshot.contextTitle ?? '',
+      queueJson: encodedQueue,
+    );
   }
 
   Future<Uri?> _resolveUriOrNull(String path) async {

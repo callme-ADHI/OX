@@ -105,25 +105,30 @@ class QueueableSongTile extends ConsumerWidget {
         }
 
         if (context.mounted) {
-          ScaffoldMessenger.of(context)
-            ..hideCurrentSnackBar()
-            ..showSnackBar(
-              SnackBar(
-                content: Text(
-                  isPlayNext
-                      ? 'Playing next: ${song.title}'
-                      : 'Queued: ${song.title}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                duration: const Duration(seconds: 2),
-                action: SnackBarAction(
-                  label: 'Queue',
-                  textColor: OxColors.accent,
-                  onPressed: () => showQueueSheet(context, ref),
-                ),
+          final messenger = ScaffoldMessenger.of(context);
+          messenger.hideCurrentSnackBar();
+          final controller = messenger.showSnackBar(
+            SnackBar(
+              content: Text(
+                isPlayNext
+                    ? 'Playing next: ${song.title}'
+                    : 'Queued: ${song.title}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-            );
+              duration: const Duration(seconds: 3),
+              action: SnackBarAction(
+                label: 'Queue',
+                textColor: OxColors.accent,
+                onPressed: () => showQueueSheet(context, ref),
+              ),
+            ),
+          );
+          Timer(const Duration(seconds: 4), () {
+            try {
+              controller.close();
+            } catch (_) {}
+          });
         }
         return false;
       },

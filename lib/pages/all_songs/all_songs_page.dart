@@ -74,6 +74,8 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
     final songs = ref.watch(sortedSongsProvider);
     final sortOption = ref.watch(songSortProvider);
     final searchQuery = ref.watch(songSearchQueryProvider);
+    final profile = ref.watch(profileProvider);
+    final allSongsShuffle = profile.allSongsShuffle;
     final playback = ref.watch(playbackProvider);
     final activeSong = playback.currentSong;
 
@@ -291,9 +293,15 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                         child: OutlinedButton.icon(
                           key: const ValueKey('all_songs_play_all_btn'),
                           onPressed: () async {
+                            await ref
+                                .read(profileProvider.notifier)
+                                .setAllSongsShuffle(false);
                             await ref.read(playerServiceProvider).playSongList(
                                   songs,
                                   initialIndex: 0,
+                                  shuffle: false,
+                                  contextId: 'all_songs',
+                                  contextTitle: 'All Songs',
                                 );
                             widget.onOpenPlay();
                           },
@@ -319,9 +327,17 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                         child: OutlinedButton.icon(
                           key: const ValueKey('all_songs_shuffle_btn'),
                           onPressed: () async {
+                            final nextShuffle = !allSongsShuffle;
+                            await ref
+                                .read(profileProvider.notifier)
+                                .setAllSongsShuffle(nextShuffle);
                             await ref
                                 .read(playerServiceProvider)
-                                .toggleOrStartShuffle(songs);
+                                .toggleOrStartShuffle(
+                                  songs,
+                                  contextId: 'all_songs',
+                                  contextTitle: 'All Songs',
+                                );
                           },
                           icon: const Icon(
                             Icons.shuffle_rounded,
@@ -333,11 +349,11 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                             style: TextStyle(color: OxColors.textPrimary),
                           ),
                           style: OutlinedButton.styleFrom(
-                            backgroundColor: playback.shuffleEnabled
+                            backgroundColor: allSongsShuffle
                                 ? OxColors.accent
                                 : OxColors.surface,
                             side: BorderSide(
-                              color: playback.shuffleEnabled
+                              color: allSongsShuffle
                                   ? OxColors.accent
                                   : OxColors.borderSubtle,
                             ),
@@ -445,6 +461,9 @@ class _AllSongsPageState extends ConsumerState<AllSongsPage> {
                                           .playSongList(
                                             songs,
                                             initialIndex: index,
+                                            shuffle: allSongsShuffle,
+                                            contextId: 'all_songs',
+                                            contextTitle: 'All Songs',
                                           );
                                       widget.onOpenPlay();
                                     },

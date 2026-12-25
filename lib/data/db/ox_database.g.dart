@@ -757,6 +757,21 @@ class $PlaylistsTable extends Playlists
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _shuffleEnabledMeta = const VerificationMeta(
+    'shuffleEnabled',
+  );
+  @override
+  late final GeneratedColumn<bool> shuffleEnabled = GeneratedColumn<bool>(
+    'shuffle_enabled',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("shuffle_enabled" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
   static const VerificationMeta _createdAtMeta = const VerificationMeta(
     'createdAt',
   );
@@ -769,7 +784,13 @@ class $PlaylistsTable extends Playlists
     requiredDuringInsert: true,
   );
   @override
-  List<GeneratedColumn> get $columns => [id, name, customCoverPath, createdAt];
+  List<GeneratedColumn> get $columns => [
+    id,
+    name,
+    customCoverPath,
+    shuffleEnabled,
+    createdAt,
+  ];
   @override
   String get aliasedName => _alias ?? actualTableName;
   @override
@@ -804,6 +825,15 @@ class $PlaylistsTable extends Playlists
         ),
       );
     }
+    if (data.containsKey('shuffle_enabled')) {
+      context.handle(
+        _shuffleEnabledMeta,
+        shuffleEnabled.isAcceptableOrUnknown(
+          data['shuffle_enabled']!,
+          _shuffleEnabledMeta,
+        ),
+      );
+    }
     if (data.containsKey('created_at')) {
       context.handle(
         _createdAtMeta,
@@ -833,6 +863,10 @@ class $PlaylistsTable extends Playlists
         DriftSqlType.string,
         data['${effectivePrefix}custom_cover_path'],
       ),
+      shuffleEnabled: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}shuffle_enabled'],
+      )!,
       createdAt: attachedDatabase.typeMapping.read(
         DriftSqlType.dateTime,
         data['${effectivePrefix}created_at'],
@@ -850,11 +884,13 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
   final String id;
   final String name;
   final String? customCoverPath;
+  final bool shuffleEnabled;
   final DateTime createdAt;
   const PlaylistRow({
     required this.id,
     required this.name,
     this.customCoverPath,
+    required this.shuffleEnabled,
     required this.createdAt,
   });
   @override
@@ -865,6 +901,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
     if (!nullToAbsent || customCoverPath != null) {
       map['custom_cover_path'] = Variable<String>(customCoverPath);
     }
+    map['shuffle_enabled'] = Variable<bool>(shuffleEnabled);
     map['created_at'] = Variable<DateTime>(createdAt);
     return map;
   }
@@ -876,6 +913,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
       customCoverPath: customCoverPath == null && nullToAbsent
           ? const Value.absent()
           : Value(customCoverPath),
+      shuffleEnabled: Value(shuffleEnabled),
       createdAt: Value(createdAt),
     );
   }
@@ -889,6 +927,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
       id: serializer.fromJson<String>(json['id']),
       name: serializer.fromJson<String>(json['name']),
       customCoverPath: serializer.fromJson<String?>(json['customCoverPath']),
+      shuffleEnabled: serializer.fromJson<bool>(json['shuffleEnabled']),
       createdAt: serializer.fromJson<DateTime>(json['createdAt']),
     );
   }
@@ -899,6 +938,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
       'id': serializer.toJson<String>(id),
       'name': serializer.toJson<String>(name),
       'customCoverPath': serializer.toJson<String?>(customCoverPath),
+      'shuffleEnabled': serializer.toJson<bool>(shuffleEnabled),
       'createdAt': serializer.toJson<DateTime>(createdAt),
     };
   }
@@ -907,6 +947,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
     String? id,
     String? name,
     Value<String?> customCoverPath = const Value.absent(),
+    bool? shuffleEnabled,
     DateTime? createdAt,
   }) => PlaylistRow(
     id: id ?? this.id,
@@ -914,6 +955,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
     customCoverPath: customCoverPath.present
         ? customCoverPath.value
         : this.customCoverPath,
+    shuffleEnabled: shuffleEnabled ?? this.shuffleEnabled,
     createdAt: createdAt ?? this.createdAt,
   );
   PlaylistRow copyWithCompanion(PlaylistsCompanion data) {
@@ -923,6 +965,9 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
       customCoverPath: data.customCoverPath.present
           ? data.customCoverPath.value
           : this.customCoverPath,
+      shuffleEnabled: data.shuffleEnabled.present
+          ? data.shuffleEnabled.value
+          : this.shuffleEnabled,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
     );
   }
@@ -933,13 +978,15 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
           ..write('id: $id, ')
           ..write('name: $name, ')
           ..write('customCoverPath: $customCoverPath, ')
+          ..write('shuffleEnabled: $shuffleEnabled, ')
           ..write('createdAt: $createdAt')
           ..write(')'))
         .toString();
   }
 
   @override
-  int get hashCode => Object.hash(id, name, customCoverPath, createdAt);
+  int get hashCode =>
+      Object.hash(id, name, customCoverPath, shuffleEnabled, createdAt);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -947,6 +994,7 @@ class PlaylistRow extends DataClass implements Insertable<PlaylistRow> {
           other.id == this.id &&
           other.name == this.name &&
           other.customCoverPath == this.customCoverPath &&
+          other.shuffleEnabled == this.shuffleEnabled &&
           other.createdAt == this.createdAt);
 }
 
@@ -954,12 +1002,14 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
   final Value<String> id;
   final Value<String> name;
   final Value<String?> customCoverPath;
+  final Value<bool> shuffleEnabled;
   final Value<DateTime> createdAt;
   final Value<int> rowid;
   const PlaylistsCompanion({
     this.id = const Value.absent(),
     this.name = const Value.absent(),
     this.customCoverPath = const Value.absent(),
+    this.shuffleEnabled = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -967,6 +1017,7 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
     required String id,
     required String name,
     this.customCoverPath = const Value.absent(),
+    this.shuffleEnabled = const Value.absent(),
     required DateTime createdAt,
     this.rowid = const Value.absent(),
   }) : id = Value(id),
@@ -976,6 +1027,7 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
     Expression<String>? id,
     Expression<String>? name,
     Expression<String>? customCoverPath,
+    Expression<bool>? shuffleEnabled,
     Expression<DateTime>? createdAt,
     Expression<int>? rowid,
   }) {
@@ -983,6 +1035,7 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
       if (id != null) 'id': id,
       if (name != null) 'name': name,
       if (customCoverPath != null) 'custom_cover_path': customCoverPath,
+      if (shuffleEnabled != null) 'shuffle_enabled': shuffleEnabled,
       if (createdAt != null) 'created_at': createdAt,
       if (rowid != null) 'rowid': rowid,
     });
@@ -992,6 +1045,7 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
     Value<String>? id,
     Value<String>? name,
     Value<String?>? customCoverPath,
+    Value<bool>? shuffleEnabled,
     Value<DateTime>? createdAt,
     Value<int>? rowid,
   }) {
@@ -999,6 +1053,7 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
       id: id ?? this.id,
       name: name ?? this.name,
       customCoverPath: customCoverPath ?? this.customCoverPath,
+      shuffleEnabled: shuffleEnabled ?? this.shuffleEnabled,
       createdAt: createdAt ?? this.createdAt,
       rowid: rowid ?? this.rowid,
     );
@@ -1016,6 +1071,9 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
     if (customCoverPath.present) {
       map['custom_cover_path'] = Variable<String>(customCoverPath.value);
     }
+    if (shuffleEnabled.present) {
+      map['shuffle_enabled'] = Variable<bool>(shuffleEnabled.value);
+    }
     if (createdAt.present) {
       map['created_at'] = Variable<DateTime>(createdAt.value);
     }
@@ -1031,6 +1089,7 @@ class PlaylistsCompanion extends UpdateCompanion<PlaylistRow> {
           ..write('id: $id, ')
           ..write('name: $name, ')
           ..write('customCoverPath: $customCoverPath, ')
+          ..write('shuffleEnabled: $shuffleEnabled, ')
           ..write('createdAt: $createdAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -2354,6 +2413,33 @@ class $AppSettingsTable extends AppSettings
     ),
     defaultValue: const Constant(true),
   );
+  static const VerificationMeta _navStyleMeta = const VerificationMeta(
+    'navStyle',
+  );
+  @override
+  late final GeneratedColumn<String> navStyle = GeneratedColumn<String>(
+    'nav_style',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('normal'),
+  );
+  static const VerificationMeta _allSongsShuffleMeta = const VerificationMeta(
+    'allSongsShuffle',
+  );
+  @override
+  late final GeneratedColumn<bool> allSongsShuffle = GeneratedColumn<bool>(
+    'all_songs_shuffle',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("all_songs_shuffle" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
   static const VerificationMeta _lastPlayedSongIdMeta = const VerificationMeta(
     'lastPlayedSongId',
   );
@@ -2376,13 +2462,51 @@ class $AppSettingsTable extends AppSettings
     requiredDuringInsert: false,
     defaultValue: const Constant(0),
   );
+  static const VerificationMeta _lastContextIdMeta = const VerificationMeta(
+    'lastContextId',
+  );
+  @override
+  late final GeneratedColumn<String> lastContextId = GeneratedColumn<String>(
+    'last_context_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _lastContextTitleMeta = const VerificationMeta(
+    'lastContextTitle',
+  );
+  @override
+  late final GeneratedColumn<String> lastContextTitle = GeneratedColumn<String>(
+    'last_context_title',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _lastQueueJsonMeta = const VerificationMeta(
+    'lastQueueJson',
+  );
+  @override
+  late final GeneratedColumn<String> lastQueueJson = GeneratedColumn<String>(
+    'last_queue_json',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
     hapticsEnabled,
     radialSoundEnabled,
+    navStyle,
+    allSongsShuffle,
     lastPlayedSongId,
     lastPlayedPositionMs,
+    lastContextId,
+    lastContextTitle,
+    lastQueueJson,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2417,6 +2541,21 @@ class $AppSettingsTable extends AppSettings
         ),
       );
     }
+    if (data.containsKey('nav_style')) {
+      context.handle(
+        _navStyleMeta,
+        navStyle.isAcceptableOrUnknown(data['nav_style']!, _navStyleMeta),
+      );
+    }
+    if (data.containsKey('all_songs_shuffle')) {
+      context.handle(
+        _allSongsShuffleMeta,
+        allSongsShuffle.isAcceptableOrUnknown(
+          data['all_songs_shuffle']!,
+          _allSongsShuffleMeta,
+        ),
+      );
+    }
     if (data.containsKey('last_played_song_id')) {
       context.handle(
         _lastPlayedSongIdMeta,
@@ -2432,6 +2571,33 @@ class $AppSettingsTable extends AppSettings
         lastPlayedPositionMs.isAcceptableOrUnknown(
           data['last_played_position_ms']!,
           _lastPlayedPositionMsMeta,
+        ),
+      );
+    }
+    if (data.containsKey('last_context_id')) {
+      context.handle(
+        _lastContextIdMeta,
+        lastContextId.isAcceptableOrUnknown(
+          data['last_context_id']!,
+          _lastContextIdMeta,
+        ),
+      );
+    }
+    if (data.containsKey('last_context_title')) {
+      context.handle(
+        _lastContextTitleMeta,
+        lastContextTitle.isAcceptableOrUnknown(
+          data['last_context_title']!,
+          _lastContextTitleMeta,
+        ),
+      );
+    }
+    if (data.containsKey('last_queue_json')) {
+      context.handle(
+        _lastQueueJsonMeta,
+        lastQueueJson.isAcceptableOrUnknown(
+          data['last_queue_json']!,
+          _lastQueueJsonMeta,
         ),
       );
     }
@@ -2456,6 +2622,14 @@ class $AppSettingsTable extends AppSettings
         DriftSqlType.bool,
         data['${effectivePrefix}radial_sound_enabled'],
       )!,
+      navStyle: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}nav_style'],
+      )!,
+      allSongsShuffle: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}all_songs_shuffle'],
+      )!,
       lastPlayedSongId: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}last_played_song_id'],
@@ -2464,6 +2638,18 @@ class $AppSettingsTable extends AppSettings
         DriftSqlType.int,
         data['${effectivePrefix}last_played_position_ms'],
       )!,
+      lastContextId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_context_id'],
+      ),
+      lastContextTitle: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_context_title'],
+      ),
+      lastQueueJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_queue_json'],
+      ),
     );
   }
 
@@ -2477,14 +2663,24 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
   final int id;
   final bool hapticsEnabled;
   final bool radialSoundEnabled;
+  final String navStyle;
+  final bool allSongsShuffle;
   final String? lastPlayedSongId;
   final int lastPlayedPositionMs;
+  final String? lastContextId;
+  final String? lastContextTitle;
+  final String? lastQueueJson;
   const AppSettingRow({
     required this.id,
     required this.hapticsEnabled,
     required this.radialSoundEnabled,
+    required this.navStyle,
+    required this.allSongsShuffle,
     this.lastPlayedSongId,
     required this.lastPlayedPositionMs,
+    this.lastContextId,
+    this.lastContextTitle,
+    this.lastQueueJson,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2492,10 +2688,21 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
     map['id'] = Variable<int>(id);
     map['haptics_enabled'] = Variable<bool>(hapticsEnabled);
     map['radial_sound_enabled'] = Variable<bool>(radialSoundEnabled);
+    map['nav_style'] = Variable<String>(navStyle);
+    map['all_songs_shuffle'] = Variable<bool>(allSongsShuffle);
     if (!nullToAbsent || lastPlayedSongId != null) {
       map['last_played_song_id'] = Variable<String>(lastPlayedSongId);
     }
     map['last_played_position_ms'] = Variable<int>(lastPlayedPositionMs);
+    if (!nullToAbsent || lastContextId != null) {
+      map['last_context_id'] = Variable<String>(lastContextId);
+    }
+    if (!nullToAbsent || lastContextTitle != null) {
+      map['last_context_title'] = Variable<String>(lastContextTitle);
+    }
+    if (!nullToAbsent || lastQueueJson != null) {
+      map['last_queue_json'] = Variable<String>(lastQueueJson);
+    }
     return map;
   }
 
@@ -2504,10 +2711,21 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
       id: Value(id),
       hapticsEnabled: Value(hapticsEnabled),
       radialSoundEnabled: Value(radialSoundEnabled),
+      navStyle: Value(navStyle),
+      allSongsShuffle: Value(allSongsShuffle),
       lastPlayedSongId: lastPlayedSongId == null && nullToAbsent
           ? const Value.absent()
           : Value(lastPlayedSongId),
       lastPlayedPositionMs: Value(lastPlayedPositionMs),
+      lastContextId: lastContextId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastContextId),
+      lastContextTitle: lastContextTitle == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastContextTitle),
+      lastQueueJson: lastQueueJson == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastQueueJson),
     );
   }
 
@@ -2520,10 +2738,15 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
       id: serializer.fromJson<int>(json['id']),
       hapticsEnabled: serializer.fromJson<bool>(json['hapticsEnabled']),
       radialSoundEnabled: serializer.fromJson<bool>(json['radialSoundEnabled']),
+      navStyle: serializer.fromJson<String>(json['navStyle']),
+      allSongsShuffle: serializer.fromJson<bool>(json['allSongsShuffle']),
       lastPlayedSongId: serializer.fromJson<String?>(json['lastPlayedSongId']),
       lastPlayedPositionMs: serializer.fromJson<int>(
         json['lastPlayedPositionMs'],
       ),
+      lastContextId: serializer.fromJson<String?>(json['lastContextId']),
+      lastContextTitle: serializer.fromJson<String?>(json['lastContextTitle']),
+      lastQueueJson: serializer.fromJson<String?>(json['lastQueueJson']),
     );
   }
   @override
@@ -2533,8 +2756,13 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
       'id': serializer.toJson<int>(id),
       'hapticsEnabled': serializer.toJson<bool>(hapticsEnabled),
       'radialSoundEnabled': serializer.toJson<bool>(radialSoundEnabled),
+      'navStyle': serializer.toJson<String>(navStyle),
+      'allSongsShuffle': serializer.toJson<bool>(allSongsShuffle),
       'lastPlayedSongId': serializer.toJson<String?>(lastPlayedSongId),
       'lastPlayedPositionMs': serializer.toJson<int>(lastPlayedPositionMs),
+      'lastContextId': serializer.toJson<String?>(lastContextId),
+      'lastContextTitle': serializer.toJson<String?>(lastContextTitle),
+      'lastQueueJson': serializer.toJson<String?>(lastQueueJson),
     };
   }
 
@@ -2542,16 +2770,32 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
     int? id,
     bool? hapticsEnabled,
     bool? radialSoundEnabled,
+    String? navStyle,
+    bool? allSongsShuffle,
     Value<String?> lastPlayedSongId = const Value.absent(),
     int? lastPlayedPositionMs,
+    Value<String?> lastContextId = const Value.absent(),
+    Value<String?> lastContextTitle = const Value.absent(),
+    Value<String?> lastQueueJson = const Value.absent(),
   }) => AppSettingRow(
     id: id ?? this.id,
     hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
     radialSoundEnabled: radialSoundEnabled ?? this.radialSoundEnabled,
+    navStyle: navStyle ?? this.navStyle,
+    allSongsShuffle: allSongsShuffle ?? this.allSongsShuffle,
     lastPlayedSongId: lastPlayedSongId.present
         ? lastPlayedSongId.value
         : this.lastPlayedSongId,
     lastPlayedPositionMs: lastPlayedPositionMs ?? this.lastPlayedPositionMs,
+    lastContextId: lastContextId.present
+        ? lastContextId.value
+        : this.lastContextId,
+    lastContextTitle: lastContextTitle.present
+        ? lastContextTitle.value
+        : this.lastContextTitle,
+    lastQueueJson: lastQueueJson.present
+        ? lastQueueJson.value
+        : this.lastQueueJson,
   );
   AppSettingRow copyWithCompanion(AppSettingsCompanion data) {
     return AppSettingRow(
@@ -2562,12 +2806,25 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
       radialSoundEnabled: data.radialSoundEnabled.present
           ? data.radialSoundEnabled.value
           : this.radialSoundEnabled,
+      navStyle: data.navStyle.present ? data.navStyle.value : this.navStyle,
+      allSongsShuffle: data.allSongsShuffle.present
+          ? data.allSongsShuffle.value
+          : this.allSongsShuffle,
       lastPlayedSongId: data.lastPlayedSongId.present
           ? data.lastPlayedSongId.value
           : this.lastPlayedSongId,
       lastPlayedPositionMs: data.lastPlayedPositionMs.present
           ? data.lastPlayedPositionMs.value
           : this.lastPlayedPositionMs,
+      lastContextId: data.lastContextId.present
+          ? data.lastContextId.value
+          : this.lastContextId,
+      lastContextTitle: data.lastContextTitle.present
+          ? data.lastContextTitle.value
+          : this.lastContextTitle,
+      lastQueueJson: data.lastQueueJson.present
+          ? data.lastQueueJson.value
+          : this.lastQueueJson,
     );
   }
 
@@ -2577,8 +2834,13 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
           ..write('id: $id, ')
           ..write('hapticsEnabled: $hapticsEnabled, ')
           ..write('radialSoundEnabled: $radialSoundEnabled, ')
+          ..write('navStyle: $navStyle, ')
+          ..write('allSongsShuffle: $allSongsShuffle, ')
           ..write('lastPlayedSongId: $lastPlayedSongId, ')
-          ..write('lastPlayedPositionMs: $lastPlayedPositionMs')
+          ..write('lastPlayedPositionMs: $lastPlayedPositionMs, ')
+          ..write('lastContextId: $lastContextId, ')
+          ..write('lastContextTitle: $lastContextTitle, ')
+          ..write('lastQueueJson: $lastQueueJson')
           ..write(')'))
         .toString();
   }
@@ -2588,8 +2850,13 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
     id,
     hapticsEnabled,
     radialSoundEnabled,
+    navStyle,
+    allSongsShuffle,
     lastPlayedSongId,
     lastPlayedPositionMs,
+    lastContextId,
+    lastContextTitle,
+    lastQueueJson,
   );
   @override
   bool operator ==(Object other) =>
@@ -2598,45 +2865,75 @@ class AppSettingRow extends DataClass implements Insertable<AppSettingRow> {
           other.id == this.id &&
           other.hapticsEnabled == this.hapticsEnabled &&
           other.radialSoundEnabled == this.radialSoundEnabled &&
+          other.navStyle == this.navStyle &&
+          other.allSongsShuffle == this.allSongsShuffle &&
           other.lastPlayedSongId == this.lastPlayedSongId &&
-          other.lastPlayedPositionMs == this.lastPlayedPositionMs);
+          other.lastPlayedPositionMs == this.lastPlayedPositionMs &&
+          other.lastContextId == this.lastContextId &&
+          other.lastContextTitle == this.lastContextTitle &&
+          other.lastQueueJson == this.lastQueueJson);
 }
 
 class AppSettingsCompanion extends UpdateCompanion<AppSettingRow> {
   final Value<int> id;
   final Value<bool> hapticsEnabled;
   final Value<bool> radialSoundEnabled;
+  final Value<String> navStyle;
+  final Value<bool> allSongsShuffle;
   final Value<String?> lastPlayedSongId;
   final Value<int> lastPlayedPositionMs;
+  final Value<String?> lastContextId;
+  final Value<String?> lastContextTitle;
+  final Value<String?> lastQueueJson;
   const AppSettingsCompanion({
     this.id = const Value.absent(),
     this.hapticsEnabled = const Value.absent(),
     this.radialSoundEnabled = const Value.absent(),
+    this.navStyle = const Value.absent(),
+    this.allSongsShuffle = const Value.absent(),
     this.lastPlayedSongId = const Value.absent(),
     this.lastPlayedPositionMs = const Value.absent(),
+    this.lastContextId = const Value.absent(),
+    this.lastContextTitle = const Value.absent(),
+    this.lastQueueJson = const Value.absent(),
   });
   AppSettingsCompanion.insert({
     this.id = const Value.absent(),
     this.hapticsEnabled = const Value.absent(),
     this.radialSoundEnabled = const Value.absent(),
+    this.navStyle = const Value.absent(),
+    this.allSongsShuffle = const Value.absent(),
     this.lastPlayedSongId = const Value.absent(),
     this.lastPlayedPositionMs = const Value.absent(),
+    this.lastContextId = const Value.absent(),
+    this.lastContextTitle = const Value.absent(),
+    this.lastQueueJson = const Value.absent(),
   });
   static Insertable<AppSettingRow> custom({
     Expression<int>? id,
     Expression<bool>? hapticsEnabled,
     Expression<bool>? radialSoundEnabled,
+    Expression<String>? navStyle,
+    Expression<bool>? allSongsShuffle,
     Expression<String>? lastPlayedSongId,
     Expression<int>? lastPlayedPositionMs,
+    Expression<String>? lastContextId,
+    Expression<String>? lastContextTitle,
+    Expression<String>? lastQueueJson,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
       if (hapticsEnabled != null) 'haptics_enabled': hapticsEnabled,
       if (radialSoundEnabled != null)
         'radial_sound_enabled': radialSoundEnabled,
+      if (navStyle != null) 'nav_style': navStyle,
+      if (allSongsShuffle != null) 'all_songs_shuffle': allSongsShuffle,
       if (lastPlayedSongId != null) 'last_played_song_id': lastPlayedSongId,
       if (lastPlayedPositionMs != null)
         'last_played_position_ms': lastPlayedPositionMs,
+      if (lastContextId != null) 'last_context_id': lastContextId,
+      if (lastContextTitle != null) 'last_context_title': lastContextTitle,
+      if (lastQueueJson != null) 'last_queue_json': lastQueueJson,
     });
   }
 
@@ -2644,15 +2941,25 @@ class AppSettingsCompanion extends UpdateCompanion<AppSettingRow> {
     Value<int>? id,
     Value<bool>? hapticsEnabled,
     Value<bool>? radialSoundEnabled,
+    Value<String>? navStyle,
+    Value<bool>? allSongsShuffle,
     Value<String?>? lastPlayedSongId,
     Value<int>? lastPlayedPositionMs,
+    Value<String?>? lastContextId,
+    Value<String?>? lastContextTitle,
+    Value<String?>? lastQueueJson,
   }) {
     return AppSettingsCompanion(
       id: id ?? this.id,
       hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
       radialSoundEnabled: radialSoundEnabled ?? this.radialSoundEnabled,
+      navStyle: navStyle ?? this.navStyle,
+      allSongsShuffle: allSongsShuffle ?? this.allSongsShuffle,
       lastPlayedSongId: lastPlayedSongId ?? this.lastPlayedSongId,
       lastPlayedPositionMs: lastPlayedPositionMs ?? this.lastPlayedPositionMs,
+      lastContextId: lastContextId ?? this.lastContextId,
+      lastContextTitle: lastContextTitle ?? this.lastContextTitle,
+      lastQueueJson: lastQueueJson ?? this.lastQueueJson,
     );
   }
 
@@ -2668,6 +2975,12 @@ class AppSettingsCompanion extends UpdateCompanion<AppSettingRow> {
     if (radialSoundEnabled.present) {
       map['radial_sound_enabled'] = Variable<bool>(radialSoundEnabled.value);
     }
+    if (navStyle.present) {
+      map['nav_style'] = Variable<String>(navStyle.value);
+    }
+    if (allSongsShuffle.present) {
+      map['all_songs_shuffle'] = Variable<bool>(allSongsShuffle.value);
+    }
     if (lastPlayedSongId.present) {
       map['last_played_song_id'] = Variable<String>(lastPlayedSongId.value);
     }
@@ -2675,6 +2988,15 @@ class AppSettingsCompanion extends UpdateCompanion<AppSettingRow> {
       map['last_played_position_ms'] = Variable<int>(
         lastPlayedPositionMs.value,
       );
+    }
+    if (lastContextId.present) {
+      map['last_context_id'] = Variable<String>(lastContextId.value);
+    }
+    if (lastContextTitle.present) {
+      map['last_context_title'] = Variable<String>(lastContextTitle.value);
+    }
+    if (lastQueueJson.present) {
+      map['last_queue_json'] = Variable<String>(lastQueueJson.value);
     }
     return map;
   }
@@ -2685,8 +3007,13 @@ class AppSettingsCompanion extends UpdateCompanion<AppSettingRow> {
           ..write('id: $id, ')
           ..write('hapticsEnabled: $hapticsEnabled, ')
           ..write('radialSoundEnabled: $radialSoundEnabled, ')
+          ..write('navStyle: $navStyle, ')
+          ..write('allSongsShuffle: $allSongsShuffle, ')
           ..write('lastPlayedSongId: $lastPlayedSongId, ')
-          ..write('lastPlayedPositionMs: $lastPlayedPositionMs')
+          ..write('lastPlayedPositionMs: $lastPlayedPositionMs, ')
+          ..write('lastContextId: $lastContextId, ')
+          ..write('lastContextTitle: $lastContextTitle, ')
+          ..write('lastQueueJson: $lastQueueJson')
           ..write(')'))
         .toString();
   }
@@ -3063,6 +3390,7 @@ typedef $$PlaylistsTableCreateCompanionBuilder = PlaylistsCompanion Function({
   required String id,
   required String name,
   Value<String?> customCoverPath,
+  Value<bool> shuffleEnabled,
   required DateTime createdAt,
   Value<int> rowid,
 });
@@ -3070,6 +3398,7 @@ typedef $$PlaylistsTableUpdateCompanionBuilder = PlaylistsCompanion Function({
   Value<String> id,
   Value<String> name,
   Value<String?> customCoverPath,
+  Value<bool> shuffleEnabled,
   Value<DateTime> createdAt,
   Value<int> rowid,
 });
@@ -3095,6 +3424,11 @@ class $$PlaylistsTableFilterComposer
 
   ColumnFilters<String> get customCoverPath => $composableBuilder(
     column: $table.customCoverPath,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get shuffleEnabled => $composableBuilder(
+    column: $table.shuffleEnabled,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3128,6 +3462,11 @@ class $$PlaylistsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<bool> get shuffleEnabled => $composableBuilder(
+    column: $table.shuffleEnabled,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<DateTime> get createdAt => $composableBuilder(
     column: $table.createdAt,
     builder: (column) => ColumnOrderings(column),
@@ -3151,6 +3490,11 @@ class $$PlaylistsTableAnnotationComposer
 
   GeneratedColumn<String> get customCoverPath => $composableBuilder(
     column: $table.customCoverPath,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<bool> get shuffleEnabled => $composableBuilder(
+    column: $table.shuffleEnabled,
     builder: (column) => column,
   );
 
@@ -3192,12 +3536,14 @@ class $$PlaylistsTableTableManager
                 Value<String> id = const Value.absent(),
                 Value<String> name = const Value.absent(),
                 Value<String?> customCoverPath = const Value.absent(),
+                Value<bool> shuffleEnabled = const Value.absent(),
                 Value<DateTime> createdAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => PlaylistsCompanion(
                 id: id,
                 name: name,
                 customCoverPath: customCoverPath,
+                shuffleEnabled: shuffleEnabled,
                 createdAt: createdAt,
                 rowid: rowid,
               ),
@@ -3206,12 +3552,14 @@ class $$PlaylistsTableTableManager
                 required String id,
                 required String name,
                 Value<String?> customCoverPath = const Value.absent(),
+                Value<bool> shuffleEnabled = const Value.absent(),
                 required DateTime createdAt,
                 Value<int> rowid = const Value.absent(),
               }) => PlaylistsCompanion.insert(
                 id: id,
                 name: name,
                 customCoverPath: customCoverPath,
+                shuffleEnabled: shuffleEnabled,
                 createdAt: createdAt,
                 rowid: rowid,
               ),
@@ -3956,16 +4304,26 @@ typedef $$AppSettingsTableCreateCompanionBuilder =
       Value<int> id,
       Value<bool> hapticsEnabled,
       Value<bool> radialSoundEnabled,
+      Value<String> navStyle,
+      Value<bool> allSongsShuffle,
       Value<String?> lastPlayedSongId,
       Value<int> lastPlayedPositionMs,
+      Value<String?> lastContextId,
+      Value<String?> lastContextTitle,
+      Value<String?> lastQueueJson,
     });
 typedef $$AppSettingsTableUpdateCompanionBuilder =
     AppSettingsCompanion Function({
       Value<int> id,
       Value<bool> hapticsEnabled,
       Value<bool> radialSoundEnabled,
+      Value<String> navStyle,
+      Value<bool> allSongsShuffle,
       Value<String?> lastPlayedSongId,
       Value<int> lastPlayedPositionMs,
+      Value<String?> lastContextId,
+      Value<String?> lastContextTitle,
+      Value<String?> lastQueueJson,
     });
 
 class $$AppSettingsTableFilterComposer
@@ -3992,6 +4350,16 @@ class $$AppSettingsTableFilterComposer
     builder: (column) => ColumnFilters(column),
   );
 
+  ColumnFilters<String> get navStyle => $composableBuilder(
+    column: $table.navStyle,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get allSongsShuffle => $composableBuilder(
+    column: $table.allSongsShuffle,
+    builder: (column) => ColumnFilters(column),
+  );
+
   ColumnFilters<String> get lastPlayedSongId => $composableBuilder(
     column: $table.lastPlayedSongId,
     builder: (column) => ColumnFilters(column),
@@ -3999,6 +4367,21 @@ class $$AppSettingsTableFilterComposer
 
   ColumnFilters<int> get lastPlayedPositionMs => $composableBuilder(
     column: $table.lastPlayedPositionMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastContextId => $composableBuilder(
+    column: $table.lastContextId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastContextTitle => $composableBuilder(
+    column: $table.lastContextTitle,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastQueueJson => $composableBuilder(
+    column: $table.lastQueueJson,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -4027,6 +4410,16 @@ class $$AppSettingsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get navStyle => $composableBuilder(
+    column: $table.navStyle,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get allSongsShuffle => $composableBuilder(
+    column: $table.allSongsShuffle,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get lastPlayedSongId => $composableBuilder(
     column: $table.lastPlayedSongId,
     builder: (column) => ColumnOrderings(column),
@@ -4034,6 +4427,21 @@ class $$AppSettingsTableOrderingComposer
 
   ColumnOrderings<int> get lastPlayedPositionMs => $composableBuilder(
     column: $table.lastPlayedPositionMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastContextId => $composableBuilder(
+    column: $table.lastContextId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastContextTitle => $composableBuilder(
+    column: $table.lastContextTitle,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastQueueJson => $composableBuilder(
+    column: $table.lastQueueJson,
     builder: (column) => ColumnOrderings(column),
   );
 }
@@ -4060,6 +4468,14 @@ class $$AppSettingsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<String> get navStyle =>
+      $composableBuilder(column: $table.navStyle, builder: (column) => column);
+
+  GeneratedColumn<bool> get allSongsShuffle => $composableBuilder(
+    column: $table.allSongsShuffle,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<String> get lastPlayedSongId => $composableBuilder(
     column: $table.lastPlayedSongId,
     builder: (column) => column,
@@ -4067,6 +4483,21 @@ class $$AppSettingsTableAnnotationComposer
 
   GeneratedColumn<int> get lastPlayedPositionMs => $composableBuilder(
     column: $table.lastPlayedPositionMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get lastContextId => $composableBuilder(
+    column: $table.lastContextId,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get lastContextTitle => $composableBuilder(
+    column: $table.lastContextTitle,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get lastQueueJson => $composableBuilder(
+    column: $table.lastQueueJson,
     builder: (column) => column,
   );
 }
@@ -4105,28 +4536,48 @@ class $$AppSettingsTableTableManager
                 Value<int> id = const Value.absent(),
                 Value<bool> hapticsEnabled = const Value.absent(),
                 Value<bool> radialSoundEnabled = const Value.absent(),
+                Value<String> navStyle = const Value.absent(),
+                Value<bool> allSongsShuffle = const Value.absent(),
                 Value<String?> lastPlayedSongId = const Value.absent(),
                 Value<int> lastPlayedPositionMs = const Value.absent(),
+                Value<String?> lastContextId = const Value.absent(),
+                Value<String?> lastContextTitle = const Value.absent(),
+                Value<String?> lastQueueJson = const Value.absent(),
               }) => AppSettingsCompanion(
                 id: id,
                 hapticsEnabled: hapticsEnabled,
                 radialSoundEnabled: radialSoundEnabled,
+                navStyle: navStyle,
+                allSongsShuffle: allSongsShuffle,
                 lastPlayedSongId: lastPlayedSongId,
                 lastPlayedPositionMs: lastPlayedPositionMs,
+                lastContextId: lastContextId,
+                lastContextTitle: lastContextTitle,
+                lastQueueJson: lastQueueJson,
               ),
           createCompanionCallback:
               ({
                 Value<int> id = const Value.absent(),
                 Value<bool> hapticsEnabled = const Value.absent(),
                 Value<bool> radialSoundEnabled = const Value.absent(),
+                Value<String> navStyle = const Value.absent(),
+                Value<bool> allSongsShuffle = const Value.absent(),
                 Value<String?> lastPlayedSongId = const Value.absent(),
                 Value<int> lastPlayedPositionMs = const Value.absent(),
+                Value<String?> lastContextId = const Value.absent(),
+                Value<String?> lastContextTitle = const Value.absent(),
+                Value<String?> lastQueueJson = const Value.absent(),
               }) => AppSettingsCompanion.insert(
                 id: id,
                 hapticsEnabled: hapticsEnabled,
                 radialSoundEnabled: radialSoundEnabled,
+                navStyle: navStyle,
+                allSongsShuffle: allSongsShuffle,
                 lastPlayedSongId: lastPlayedSongId,
                 lastPlayedPositionMs: lastPlayedPositionMs,
+                lastContextId: lastContextId,
+                lastContextTitle: lastContextTitle,
+                lastQueueJson: lastQueueJson,
               ),
           withReferenceMapper: (p0) => p0
               .map(

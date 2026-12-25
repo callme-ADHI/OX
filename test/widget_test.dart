@@ -9,6 +9,7 @@ import 'package:ox/core/constants/ox_constants.dart';
 import 'package:ox/core/providers/providers.dart';
 import 'package:ox/core/theme/ox_theme.dart';
 import 'package:ox/data/db/ox_database.dart';
+import 'package:ox/data/models/app_profile.dart';
 import 'package:ox/data/models/resolved_link.dart';
 import 'package:ox/data/models/song.dart';
 import 'package:ox/data/services/audio_query_service.dart';
@@ -19,6 +20,7 @@ import 'package:ox/pages/download/download_page.dart';
 import 'package:ox/pages/play/play_page.dart';
 import 'package:ox/pages/playlists/playlist_detail_page.dart';
 import 'package:ox/widgets/mini_player.dart';
+import 'package:ox/widgets/ox_bottom_nav_bar.dart';
 import 'package:ox/widgets/radial_nav_overlay.dart';
 import 'package:ox/widgets/song_tile.dart';
 import 'package:ox/widgets/splash/ox_splash.dart';
@@ -359,9 +361,24 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Solar Echo'), findsOneWidget);
 
-    // Switch to Settings (index 5) and toggle haptics.
+    // Switch to Settings (index 5) and toggle haptics + navigation bar style.
     container.read(pageIndexProvider.notifier).setPage(OxConstants.pageSettings);
     await tester.pumpAndSettle();
+    // Normal nav bar is active by default.
+    expect(find.byType(OxBottomNavBar), findsOneWidget);
+    expect(find.byType(RadialNavOverlay), findsNothing);
+    expect(container.read(profileProvider).navStyle, OxNavStyle.normal);
+
+    await tester.tap(find.byKey(const ValueKey('settings_nav_radial')));
+    await tester.pumpAndSettle();
+    expect(container.read(profileProvider).navStyle, OxNavStyle.radial);
+    expect(find.byType(RadialNavOverlay), findsOneWidget);
+    expect(find.byType(OxBottomNavBar), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('settings_nav_normal')));
+    await tester.pumpAndSettle();
+    expect(container.read(profileProvider).navStyle, OxNavStyle.normal);
+
     expect(find.text('Radial Haptics'), findsOneWidget);
     expect(container.read(profileProvider).hapticsEnabled, isTrue);
     await tester.tap(find.text('Radial Haptics'));
@@ -714,6 +731,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(playerService.queue.map((s) => s.id), ['t2']);
 
+    // Queued notification auto-dismisses within 5s (timer closes it at 4s).
+    await tester.pump(const Duration(seconds: 4, milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Playing next:'), findsNothing);
+
     // Swipe left on Cascade to Add to Queue -> appends after Breeze!
     await tester.fling(
       find.byKey(const ValueKey('all_swipe_t3')),
@@ -770,6 +792,28 @@ void main() {
     await tester.pumpAndSettle();
     final stillInPl = await db.playlistDao.watchPlaylist(playlist.id).first;
     expect(stillInPl!.songIds, ['t1', 't3']); // Swipe did NOT delete from playlist!
+
+    // MiniPlayer is visible inside PlaylistDetailPage when a song is loaded/playing!
+    expect(
+      find.descendant(
+        of: find.byType(PlaylistDetailPage),
+        matching: find.byType(MiniPlayer),
+      ),
+      findsOneWidget,
+    );
+
+    // Tapping Shuffle inside playlist persists playlist-level shuffle ON & keeps it ON
+    // when tapping another song inside the playlist.
+    await tester.tap(find.byKey(const ValueKey('playlist_shuffle_btn')));
+    await tester.pumpAndSettle();
+    final plShuffled = await db.playlistDao.watchPlaylist(playlist.id).first;
+    expect(plShuffled!.shuffleEnabled, isTrue);
+    expect(playerService.shuffleEnabled, isTrue);
+    await tester.tap(find.text('Cascade').first);
+    await tester.pumpAndSettle();
+    expect(playerService.shuffleEnabled, isTrue);
+    await tester.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+    await tester.pumpAndSettle();
 
     // Tap Play All -> opens PlayPage -> toggle Fullscreen Pure-Disk mode!
     await tester.tap(find.byKey(const ValueKey('playlist_play_all_btn')));

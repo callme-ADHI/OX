@@ -5,22 +5,26 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/constants/ox_constants.dart';
 import '../core/providers/providers.dart';
 import '../core/theme/ox_theme.dart';
+import '../data/models/app_profile.dart';
 import 'artwork_view.dart';
 import 'queue_sheet.dart';
 
-/// Persistent floating mini-player positioned cleanly above the bottom radial
-/// navigation zone. Tap or swipe up opens the full Play page.
+/// Persistent floating mini-player positioned cleanly above the bottom
+/// navigation bar or radial zone. Tap or swipe up opens the full Play page.
 class MiniPlayer extends ConsumerWidget {
   const MiniPlayer({
     super.key,
     required this.onOpenPlay,
+    this.bottomOffset,
   });
 
   final VoidCallback onOpenPlay;
+  final double? bottomOffset;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final playback = ref.watch(playbackProvider);
+    final profile = ref.watch(profileProvider);
     final song = playback.currentSong;
     if (song == null) return const SizedBox.shrink();
 
@@ -28,12 +32,16 @@ class MiniPlayer extends ConsumerWidget {
     if (mq.viewInsets.bottom > 40) return const SizedBox.shrink();
 
     final service = ref.read(playerServiceProvider);
-    final haptics = ref.watch(profileProvider).hapticsEnabled;
+    final haptics = profile.hapticsEnabled;
+    final resolvedBottom = bottomOffset ??
+        (profile.navStyle == OxNavStyle.normal
+            ? 68.0 + mq.padding.bottom
+            : OxConstants.miniPlayerBottomOffset + mq.padding.bottom * 0.65);
 
     return Positioned(
       left: 16,
       right: 16,
-      bottom: OxConstants.miniPlayerBottomOffset + mq.padding.bottom * 0.65,
+      bottom: resolvedBottom,
       child: GestureDetector(
         onTap: onOpenPlay,
         onVerticalDragEnd: (details) {

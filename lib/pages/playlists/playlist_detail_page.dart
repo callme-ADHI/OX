@@ -11,6 +11,7 @@ import '../../core/theme/ox_theme.dart';
 import '../../data/models/playlist.dart';
 import '../../data/models/song.dart';
 import '../../widgets/artwork_view.dart';
+import '../../widgets/mini_player.dart';
 import '../../widgets/playlist_picker_sheet.dart';
 import '../../widgets/queue_sheet.dart';
 import '../../widgets/queueable_song_tile.dart';
@@ -334,8 +335,10 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                 ),
               ],
             ),
-      body: Column(
+      body: Stack(
         children: [
+          Column(
+            children: [
           if (_searchExpanded)
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
@@ -408,8 +411,17 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                               ? null
                               : () async {
                                   await ref
+                                      .read(playlistDaoProvider)
+                                      .setPlaylistShuffle(playlist.id, false);
+                                  await ref
                                       .read(playerServiceProvider)
-                                      .playSongList(tracks, initialIndex: 0);
+                                      .playSongList(
+                                        tracks,
+                                        initialIndex: 0,
+                                        shuffle: false,
+                                        contextId: playlist.id,
+                                        contextTitle: playlist.name,
+                                      );
                                   widget.onOpenPlay();
                                 },
                           icon: const Icon(
@@ -435,9 +447,20 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                           onPressed: tracks.isEmpty
                               ? null
                               : () async {
+                                  final nextShuffle = !playlist.shuffleEnabled;
+                                  await ref
+                                      .read(playlistDaoProvider)
+                                      .setPlaylistShuffle(
+                                        playlist.id,
+                                        nextShuffle,
+                                      );
                                   await ref
                                       .read(playerServiceProvider)
-                                      .toggleOrStartShuffle(tracks);
+                                      .toggleOrStartShuffle(
+                                        tracks,
+                                        contextId: playlist.id,
+                                        contextTitle: playlist.name,
+                                      );
                                 },
                           icon: const Icon(
                             Icons.shuffle_rounded,
@@ -449,11 +472,11 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                             style: TextStyle(color: OxColors.textPrimary),
                           ),
                           style: OutlinedButton.styleFrom(
-                            backgroundColor: playback.shuffleEnabled
+                            backgroundColor: playlist.shuffleEnabled
                                 ? OxColors.accent
                                 : OxColors.surface,
                             side: BorderSide(
-                              color: playback.shuffleEnabled
+                              color: playlist.shuffleEnabled
                                   ? OxColors.accent
                                   : OxColors.borderSubtle,
                             ),
@@ -503,7 +526,8 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                   )
                 : ReorderableListView.builder(
                     padding: EdgeInsets.only(
-                      bottom: MediaQuery.paddingOf(context).bottom + 32,
+                      bottom: MediaQuery.paddingOf(context).bottom +
+                          (activeSong != null && !_selectionMode ? 104 : 32),
                     ),
                     buildDefaultDragHandles: false,
                     itemCount: visibleTracks.length,
@@ -575,6 +599,9 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                                         initialIndex: playlistIndex >= 0
                                             ? playlistIndex
                                             : 0,
+                                        shuffle: playlist.shuffleEnabled,
+                                        contextId: playlist.id,
+                                        contextTitle: playlist.name,
                                       );
                                   widget.onOpenPlay();
                                 },
@@ -669,6 +696,13 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
                       );
                       if (deleted && mounted) _setSelectionMode(false);
                     },
+            ),
+            ],
+          ),
+          if (!_selectionMode && activeSong != null)
+            MiniPlayer(
+              onOpenPlay: widget.onOpenPlay,
+              bottomOffset: 12 + MediaQuery.paddingOf(context).bottom,
             ),
         ],
       ),

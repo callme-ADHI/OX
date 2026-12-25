@@ -24,6 +24,8 @@ class Playlists extends Table {
   TextColumn get id => text()();
   TextColumn get name => text()();
   TextColumn get customCoverPath => text().nullable()();
+  BoolColumn get shuffleEnabled =>
+      boolean().withDefault(const Constant(false))();
   DateTimeColumn get createdAt => dateTime()();
 
   @override
@@ -70,9 +72,16 @@ class AppSettings extends Table {
   BoolColumn get hapticsEnabled => boolean().withDefault(const Constant(true))();
   BoolColumn get radialSoundEnabled =>
       boolean().withDefault(const Constant(true))();
+  TextColumn get navStyle =>
+      text().withDefault(const Constant('normal'))();
+  BoolColumn get allSongsShuffle =>
+      boolean().withDefault(const Constant(false))();
   TextColumn get lastPlayedSongId => text().nullable()();
   IntColumn get lastPlayedPositionMs =>
       integer().withDefault(const Constant(0))();
+  TextColumn get lastContextId => text().nullable()();
+  TextColumn get lastContextTitle => text().nullable()();
+  TextColumn get lastQueueJson => text().nullable()();
 
   @override
   Set<Column<Object>> get primaryKey => {id};

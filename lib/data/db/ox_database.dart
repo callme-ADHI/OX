@@ -28,7 +28,22 @@ class OxDatabase extends _$OxDatabase {
   OxDatabase.forTesting(super.executor);
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+        onCreate: (m) => m.createAll(),
+        onUpgrade: (m, from, to) async {
+          if (from < 2) {
+            await m.addColumn(playlists, playlists.shuffleEnabled);
+            await m.addColumn(appSettings, appSettings.navStyle);
+            await m.addColumn(appSettings, appSettings.allSongsShuffle);
+            await m.addColumn(appSettings, appSettings.lastContextId);
+            await m.addColumn(appSettings, appSettings.lastContextTitle);
+            await m.addColumn(appSettings, appSettings.lastQueueJson);
+          }
+        },
+      );
 
   static QueryExecutor _openConnection() {
     return driftDatabase(name: 'ox_music');

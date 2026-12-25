@@ -102,7 +102,22 @@ class _OxQueueSheet extends ConsumerWidget {
                     icon: Icons.shuffle_rounded,
                     label: playback.shuffleEnabled ? 'Shuffle On' : 'Shuffle',
                     active: playback.shuffleEnabled,
-                    onTap: entries.isEmpty ? null : service.toggleShuffle,
+                    onTap: entries.isEmpty
+                        ? null
+                        : () {
+                            service.toggleShuffle();
+                            final nextShuffle = service.shuffleEnabled;
+                            final ctxId = playback.contextId;
+                            if (ctxId == 'all_songs') {
+                              ref
+                                  .read(profileProvider.notifier)
+                                  .setAllSongsShuffle(nextShuffle);
+                            } else if (ctxId != null && ctxId.isNotEmpty) {
+                              ref
+                                  .read(playlistDaoProvider)
+                                  .setPlaylistShuffle(ctxId, nextShuffle);
+                            }
+                          },
                   ),
                   const SizedBox(width: 8),
                   _QueueModePill(

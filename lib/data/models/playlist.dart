@@ -9,6 +9,7 @@ class Playlist {
     required this.songIds,
     required this.createdAt,
     this.customCoverPath,
+    this.shuffleEnabled = false,
   });
 
   final String id;
@@ -16,6 +17,7 @@ class Playlist {
   final List<String> songIds;
   final DateTime createdAt;
   final String? customCoverPath;
+  final bool shuffleEnabled;
 
   Playlist copyWith({
     String? id,
@@ -24,6 +26,7 @@ class Playlist {
     DateTime? createdAt,
     String? customCoverPath,
     bool clearCustomCover = false,
+    bool? shuffleEnabled,
   }) {
     return Playlist(
       id: id ?? this.id,
@@ -32,6 +35,7 @@ class Playlist {
       createdAt: createdAt ?? this.createdAt,
       customCoverPath:
           clearCustomCover ? null : (customCoverPath ?? this.customCoverPath),
+      shuffleEnabled: shuffleEnabled ?? this.shuffleEnabled,
     );
   }
 
@@ -43,7 +47,8 @@ class Playlist {
         other.name == name &&
         listEquals(other.songIds, songIds) &&
         other.createdAt == createdAt &&
-        other.customCoverPath == customCoverPath;
+        other.customCoverPath == customCoverPath &&
+        other.shuffleEnabled == shuffleEnabled;
   }
 
   @override
@@ -53,5 +58,6 @@ class Playlist {
         Object.hashAll(songIds),
         createdAt,
         customCoverPath,
+        shuffleEnabled,
       );
 }

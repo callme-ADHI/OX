@@ -4,10 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/constants/ox_constants.dart';
 import '../../core/providers/providers.dart';
 import '../../core/theme/ox_theme.dart';
+import '../../data/models/playlist.dart';
 import '../../data/models/song.dart';
 import '../../widgets/artwork_view.dart';
 import '../../widgets/playlist_picker_sheet.dart';
 import '../../widgets/queue_sheet.dart';
+import '../playlists/playlist_detail_page.dart';
 
 class HomePage extends ConsumerWidget {
   const HomePage({
@@ -20,9 +22,12 @@ class HomePage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final playback = ref.watch(playbackProvider);
+    final profile = ref.watch(profileProvider);
     final freqSongsAsync = ref.watch(frequentlyPlayedProvider);
     final freqSongs = freqSongsAsync.value ?? const <Song>[];
     final allSongs = ref.watch(allSongsProvider).value ?? const <Song>[];
+    final songsById = {for (final s in allSongs) s.id: s};
+    final playlists = ref.watch(playlistsProvider).value ?? const <Playlist>[];
     final currentSong = playback.currentSong;
 
     return SafeArea(
@@ -53,17 +58,24 @@ class HomePage extends ConsumerWidget {
                 if (allSongs.isNotEmpty)
                   IconButton(
                     key: const ValueKey('home_shuffle_library_btn'),
-                    tooltip: playback.shuffleEnabled
+                    tooltip: profile.allSongsShuffle
                         ? 'Shuffle On (tap for normal order)'
                         : 'Shuffle Library',
                     onPressed: () async {
                       await ref
+                          .read(profileProvider.notifier)
+                          .setAllSongsShuffle(!profile.allSongsShuffle);
+                      await ref
                           .read(playerServiceProvider)
-                          .toggleOrStartShuffle(allSongs);
+                          .toggleOrStartShuffle(
+                            allSongs,
+                            contextId: 'all_songs',
+                            contextTitle: 'All Songs',
+                          );
                     },
                     icon: Icon(
                       Icons.shuffle_rounded,
-                      color: playback.shuffleEnabled
+                      color: profile.allSongsShuffle
                           ? OxColors.accent
                           : OxColors.textPrimary,
                       size: 22,
@@ -106,6 +118,7 @@ class HomePage extends ConsumerWidget {
               song: currentSong,
               isPlaying: playback.isPlaying,
               progress: playback.progress,
+              contextTitle: playback.contextTitle,
               onTap: currentSong == null ? null : onOpenPlay,
             ),
 
@@ -181,6 +194,69 @@ class HomePage extends ConsumerWidget {
                   },
                 ),
               ),
+
+            if (playlists.isNotEmpty) ...[
+              const SizedBox(height: 32),
+              const Text(
+                'Playlists',
+                style: TextStyle(
+                  color: OxColors.textPrimary,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.4,
+                ),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                height: 184,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: playlists.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 14),
+                  itemBuilder: (context, index) {
+                    final pl = playlists[index];
+                    return GestureDetector(
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => PlaylistDetailPage(
+                              playlistId: pl.id,
+                              onOpenPlay: onOpenPlay,
+                            ),
+                          ),
+                        );
+                      },
+                      child: SizedBox(
+                        width: 138,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            PlaylistCover(
+                              playlist: pl,
+                              songsById: songsById,
+                              size: 138,
+                              borderRadius: 10,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              pl.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: OxColors.textPrimary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: -0.2,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -264,12 +340,14 @@ class _NowPlayingCard extends StatelessWidget {
     required this.song,
     required this.isPlaying,
     required this.progress,
+    this.contextTitle,
     required this.onTap,
   });
 
   final Song? song;
   final bool isPlaying;
   final double progress;
+  final String? contextTitle;
   final VoidCallback? onTap;
 
   @override
@@ -356,15 +434,20 @@ class _NowPlayingCard extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(width: 6),
-                            Text(
-                              isPlaying ? 'NOW PLAYING' : 'LAST STOPPED',
-                              style: TextStyle(
-                                color: isPlaying
-                                    ? OxColors.accent
-                                    : OxColors.textSecondary,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 1.0,
+                            Expanded(
+                              child: Text(
+                                '${isPlaying ? 'NOW PLAYING' : 'LAST STOPPED'}'
+                                '${(contextTitle != null && contextTitle!.isNotEmpty) ? ' · ${contextTitle!.toUpperCase()}' : ''}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isPlaying
+                                      ? OxColors.accent
+                                      : OxColors.textSecondary,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 1.0,
+                                ),
                               ),
                             ),
                           ],

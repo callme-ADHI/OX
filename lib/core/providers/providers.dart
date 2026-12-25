@@ -145,6 +145,16 @@ class ProfileNotifier extends Notifier<AppProfile> {
     state = state.copyWith(radialSoundEnabled: enabled);
     await ref.read(profileDaoProvider).setRadialSoundEnabled(enabled);
   }
+
+  Future<void> setNavStyle(OxNavStyle style) async {
+    state = state.copyWith(navStyle: style);
+    await ref.read(profileDaoProvider).setNavStyle(style);
+  }
+
+  Future<void> setAllSongsShuffle(bool enabled) async {
+    state = state.copyWith(allSongsShuffle: enabled);
+    await ref.read(profileDaoProvider).setAllSongsShuffle(enabled);
+  }
 }
 
 final profileProvider = NotifierProvider<ProfileNotifier, AppProfile>(

@@ -1854,6 +1854,83 @@ void main() {
       expect(await managedFile.exists(), isFalse);
       expect(await externalFile.exists(), isTrue);
     });
+
+    test(
+        'restores full queue, context title, repeat/shuffle state, and per-playlist shuffle across restart',
+        () async {
+      final db = OxDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+
+      final s1 = Song(
+        id: 'p1',
+        filePath: '/tmp/one.mp3',
+        title: 'One',
+        artist: 'Art',
+        duration: const Duration(minutes: 2),
+        addedAt: DateTime(2026, 3, 1),
+      );
+      final s2 = Song(
+        id: 'p2',
+        filePath: '/tmp/two.mp3',
+        title: 'Two',
+        artist: 'Art',
+        duration: const Duration(minutes: 3),
+        addedAt: DateTime(2026, 3, 2),
+      );
+      final s3 = Song(
+        id: 'p3',
+        filePath: '/tmp/three.mp3',
+        title: 'Three',
+        artist: 'Art',
+        duration: const Duration(minutes: 4),
+        addedAt: DateTime(2026, 3, 3),
+      );
+      await db.songDao.upsertSong(s1);
+      await db.songDao.upsertSong(s2);
+      await db.songDao.upsertSong(s3);
+
+      final pl = await db.playlistDao.createPlaylist(
+        'Night Drive',
+        initialSongIds: ['p1', 'p2', 'p3'],
+      );
+      await db.playlistDao.setPlaylistShuffle(pl.id, true);
+      final loadedPl = await db.playlistDao.watchPlaylist(pl.id).first;
+      expect(loadedPl?.shuffleEnabled, isTrue);
+
+      final firstSession = PlayerService(
+        songDao: db.songDao,
+        profileDao: db.profileDao,
+        enablePlatformPlugins: false,
+      );
+      await firstSession.playSongList(
+        [s1, s2, s3],
+        initialIndex: 1,
+        shuffle: true,
+        contextId: pl.id,
+        contextTitle: 'Night Drive',
+      );
+      firstSession.cycleRepeatMode();
+      await firstSession.enqueueNext([s1]);
+      await firstSession.seek(const Duration(seconds: 45));
+      firstSession.dispose();
+
+      // Re-create PlayerService to simulate cold app restart.
+      final restoredSession = PlayerService(
+        songDao: db.songDao,
+        profileDao: db.profileDao,
+        enablePlatformPlugins: false,
+      );
+      addTearDown(restoredSession.dispose);
+      await restoredSession.init();
+
+      expect(restoredSession.currentSong?.id, 'p2');
+      expect(restoredSession.queue.length, 4);
+      expect(restoredSession.snapshot.contextId, pl.id);
+      expect(restoredSession.snapshot.contextTitle, 'Night Drive');
+      expect(restoredSession.shuffleEnabled, isTrue);
+      expect(restoredSession.repeatMode, OxRepeatMode.all);
+      expect(restoredSession.position, const Duration(seconds: 45));
+    });
   });
 
   test('parseArtistAndTitle handles separator and fallbacks', () {
