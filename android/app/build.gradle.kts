@@ -29,6 +29,31 @@ android {
         versionName = flutter.versionName
     }
 
+    val targetPlatforms = (project.findProperty("target-platform") as? String)
+        ?.split(",")
+        ?.mapNotNull {
+            when (it.trim()) {
+                "android-arm64" -> "arm64-v8a"
+                "android-arm" -> "armeabi-v7a"
+                "android-x64" -> "x86_64"
+                "android-x86" -> "x86"
+                else -> null
+            }
+        }
+        ?.toSet()
+        ?.takeIf { it.isNotEmpty() }
+
+    if (targetPlatforms != null) {
+        val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+        packaging {
+            jniLibs {
+                excludes += allAbis
+                    .filterNot { it in targetPlatforms }
+                    .map { "lib/$it/**" }
+            }
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
